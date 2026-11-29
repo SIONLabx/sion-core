@@ -17,13 +17,13 @@ type Provider struct {
 // 例如，Authorization、Bearer、test-token 对应 Authorization: Bearer test-token；x-api-key、空前缀、
 // test-token 对应 x-api-key: test-token。
 type Auth struct {
-	HeaderName string `json:"header_name"` //放置凭证的请求头名称，例如 Authorization 或 x-api-key；Auth 非 nil 时不能为空或纯空
+	HeaderName string `json:"header_name"` // 放置凭证的请求头名称，例如 Authorization 或 x-api-key；Auth 非 nil 时不能为空或纯空白
 	Prefix     string `json:"prefix"`      // 可选前缀，例如 Bearer；填写时前后不带空白
 	Value      string `json:"value"`       // 调用方传入的凭证值；Auth 非 nil 时不能为空或纯空白，不自动 trim
 }
 
 type Route struct {
-	Protocol Protocol `json:"protocol"` // 显式协议标识，例如 http 或 https，不能为空或纯空白
+	Protocol Protocol `json:"protocol"` // 显式协议标识，例如 openai-chat，不能为空或纯空白
 	Path     string   `json:"path"`     // 追加在 BaseURL 后的普通端点路径，例如 /chat/completions；不能为空
 }
 
