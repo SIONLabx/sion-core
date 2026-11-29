@@ -546,34 +546,28 @@ func TestResolve_HeadersAuthAndIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate case-insensitive header keys and blank header names fail deterministically", func(t *testing.T) {
-		p := validProvider()
-		p.Headers = http.Header{
-			"X-Client": {"a"},
-			"x-client": {"b"},
-		}
-		got, err := provider.Resolve(p, "m", provider.OperationChat)
-		if err == nil || !strings.Contains(err.Error(), "provider(id=codingplan).headers") {
-			t.Fatalf("expected duplicate headers error, got %v", err)
-		}
-		assertZeroTarget(t, got)
-
-		pBlank := validProvider()
-		pBlank.Headers = http.Header{"   ": {"v"}}
-		gotBlank, errBlank := provider.Resolve(pBlank, "m", provider.OperationChat)
-		if errBlank == nil || !strings.Contains(errBlank.Error(), "provider(id=codingplan).headers") {
-			t.Fatalf("expected blank header name error, got %v", errBlank)
-		}
-		assertZeroTarget(t, gotBlank)
-
-		pSpace := validProvider()
-		pSpace.Headers = http.Header{" X-Client ": {"v"}}
-		gotSpace, errSpace := provider.Resolve(pSpace, "m", provider.OperationChat)
-		if errSpace == nil || !strings.Contains(errSpace.Error(), "provider(id=codingplan).headers") {
-			t.Fatalf("expected header whitespace error, got %v", errSpace)
-		}
-		assertZeroTarget(t, gotSpace)
-	})
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		auth    *provider.Auth
+		field   string
+	}{
+		{"duplicate header", http.Header{"X-Client": {"a"}, "x-client": {"b"}}, nil, ".headers"},
+		{"duplicate header with internal space", http.Header{"X Trace": {"a"}, "x trace": {"b"}}, nil, ".headers"},
+		{"auth conflict with internal space", http.Header{"X Trace": nil}, &provider.Auth{HeaderName: "x trace", Value: "test-token"}, ".auth"},
+		{"blank header name", http.Header{"   ": {"v"}}, nil, ".headers"},
+		{"header name with outer spaces", http.Header{" X-Client ": {"v"}}, nil, ".headers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validProvider()
+			p.Headers, p.Auth = tc.headers, tc.auth
+			got, err := provider.Resolve(p, "m", provider.OperationChat)
+			if err == nil || !strings.Contains(err.Error(), "provider(id=codingplan)"+tc.field) {
+				t.Fatalf("expected error for %s, got %v", tc.field, err)
+			}
+			assertZeroTarget(t, got)
+		})
+	}
 
 	t.Run("two resolves and provider headers are mutually isolated", func(t *testing.T) {
 		backing := make([]string, 2, 8)
