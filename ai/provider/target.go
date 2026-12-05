@@ -3,13 +3,14 @@
 package provider
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/SIONLabx/sion-core/ai/aierr"
 )
 
 // Target 表示已经解析好的单次调用目标
@@ -24,35 +25,32 @@ type Target struct {
 
 // Resolve 把已选定的入口配置、模型 ID 和操作，转换成一次调用所需的 Target。
 func Resolve(p Provider, model string, operation Operation) (Target, error) {
-	var errs []error
-	prefix := "provider"
+	var issues []aierr.FieldIssue
 	if strings.TrimSpace(p.ID) == "" {
-		errs = append(errs, errors.New("provider.id: must not be blank"))
-	} else {
-		prefix = fmt.Sprintf("provider(id=%s)", p.ID)
+		issues = append(issues, requiredIssue("provider.id"))
 	}
 	if strings.TrimSpace(model) == "" {
-		errs = append(errs, errors.New("model: must not be blank"))
+		issues = append(issues, requiredIssue("model"))
 	}
 
 	missingOperation := strings.TrimSpace(string(operation)) == ""
 	if missingOperation {
-		errs = append(errs, errors.New("operation: must not be blank"))
+		issues = append(issues, requiredIssue("operation"))
 	}
-	baseURL, reason := parseBaseURL(p.BaseURL)
+	baseURL, code, reason := parseBaseURL(p.BaseURL)
 	if reason != "" {
-		errs = append(errs, fmt.Errorf("%s.base_url: %s", prefix, reason))
+		issues = append(issues, fieldIssue("provider.base_url", code, reason))
 	}
 	route, found := p.Routes[operation]
 	if !missingOperation {
-		field := fmt.Sprintf("%s.routes[%s]", prefix, operation)
-		errs = append(errs, validateRoute(route, found, field)...)
+		field := fmt.Sprintf("provider.routes[%s]", operation)
+		issues = append(issues, validateRoute(route, found, field)...)
 	}
 
-	headers, headerErrs := resolveHeaders(p.Headers, p.Auth, prefix)
-	errs = append(errs, headerErrs...)
-	if err := errors.Join(errs...); err != nil {
-		return Target{}, err
+	headers, headerIssues := resolveHeaders(p.Headers, p.Auth)
+	issues = append(issues, headerIssues...)
+	if len(issues) > 0 {
+		return Target{}, validationFailed(p, model, operation, issues)
 	}
 	return Target{
 		ProviderID: p.ID,
@@ -64,145 +62,189 @@ func Resolve(p Provider, model string, operation Operation) (Target, error) {
 	}, nil
 }
 
-func validateRoute(route Route, found bool, field string) []error {
-	if !found {
-		return []error{fmt.Errorf("%s: route is not configured", field)}
+func validationFailed(p Provider, model string, operation Operation, issues []aierr.FieldIssue) error {
+	return &aierr.Error{
+		Kind:       aierr.KindValidation,
+		Op:         "provider.Resolve",
+		ProviderID: p.ID,
+		Model:      model,
+		Operation:  string(operation),
+		Message:    "validation failed",
+		Err:        &aierr.ValidationError{Issues: issues},
 	}
-	var errs []error
-	if strings.TrimSpace(string(route.Protocol)) == "" {
-		errs = append(errs, fmt.Errorf("%s.protocol: must not be blank", field))
-	}
-	if reason := validateRoutePath(route.Path); reason != "" {
-		errs = append(errs, fmt.Errorf("%s.path: %s", field, reason))
-	}
-	return errs
 }
 
-func validateURLText(raw string) string {
-	if reason := validateSpacing(raw); reason != "" {
-		return reason
+func requiredIssue(field string) aierr.FieldIssue {
+	return fieldIssue(field, aierr.CodeRequired, "must not be blank")
+}
+
+func fieldIssue(field, code, reason string) aierr.FieldIssue {
+	return aierr.FieldIssue{Field: field, Code: code, Reason: reason}
+}
+
+func validateRoute(route Route, found bool, field string) []aierr.FieldIssue {
+	if !found {
+		return []aierr.FieldIssue{{
+			Field:  field,
+			Code:   aierr.CodeMissingRoute,
+			Reason: "route is not configured",
+		}}
+	}
+	var issues []aierr.FieldIssue
+	if strings.TrimSpace(string(route.Protocol)) == "" {
+		issues = append(issues, requiredIssue(field+".protocol"))
+	}
+	if code, reason := validateRoutePath(route.Path); reason != "" {
+		issues = append(issues, fieldIssue(field+".path", code, reason))
+	}
+	return issues
+}
+
+func validateURLText(raw string) (string, string) {
+	if code, reason := validateSpacing(raw); reason != "" {
+		return code, reason
 	}
 	if strings.Contains(raw, "\\") {
-		return "must not contain backslashes"
+		return aierr.CodeInvalidValue, "must not contain backslashes"
 	}
-	return ""
+	return "", ""
 }
 
-// 只返回字段原因，避免 URL 解析错误把地址中的凭证带入日志。
-func parseBaseURL(raw string) (*url.URL, string) {
-	if reason := validateURLText(raw); reason != "" {
-		return nil, reason
+// 返回规则和字段原因，避免 URL 解析错误把地址中的凭证带入日志。
+func parseBaseURL(raw string) (*url.URL, string, string) {
+	if code, reason := validateURLText(raw); reason != "" {
+		return nil, code, reason
 	}
 	if strings.ContainsAny(raw, "?#") {
-		return nil, "must not contain query or fragment"
+		return nil, aierr.CodeInvalidValue, "must not contain query or fragment"
 	}
 	u, err := url.Parse(raw)
 	switch {
 	case err != nil:
-		return nil, "must be a valid http or https URL"
+		return nil, aierr.CodeInvalidValue, "must be a valid http or https URL"
 	case u.Scheme != "http" && u.Scheme != "https":
-		return nil, "scheme must be http or https"
+		return nil, aierr.CodeInvalidValue, "scheme must be http or https"
 	case u.Hostname() == "":
-		return nil, "host must not be empty"
+		return nil, aierr.CodeInvalidValue, "host must not be empty"
 	case u.User != nil:
-		return nil, "must not contain embedded user credentials"
+		return nil, aierr.CodeInvalidValue, "must not contain embedded user credentials"
 	}
-	return u, ""
+	return u, "", ""
 }
 
-func validateRoutePath(raw string) string {
-	if reason := validateURLText(raw); reason != "" {
-		return reason
+func validateRoutePath(raw string) (string, string) {
+	if code, reason := validateURLText(raw); reason != "" {
+		return code, reason
 	}
 	if strings.HasPrefix(raw, "//") {
-		return "must not start with '//'"
+		return aierr.CodeInvalidValue, "must not start with '//'"
 	}
 	if strings.ContainsAny(raw, "?#") {
-		return "must not contain query or fragment"
+		return aierr.CodeInvalidValue, "must not contain query or fragment"
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "must be a valid endpoint path"
+		return aierr.CodeInvalidValue, "must be a valid endpoint path"
 	}
 	if u.Scheme != "" {
-		return "must be a relative endpoint path, not an absolute URL"
+		return aierr.CodeInvalidValue, "must be a relative endpoint path, not an absolute URL"
 	}
 	// URL.Path 已解码，编码后的斜杠和点路径段也在这里检查。
 	if strings.Contains(u.Path, "\\") {
-		return "must not contain backslashes"
+		return aierr.CodeInvalidValue, "must not contain backslashes"
 	}
 	if strings.HasPrefix(u.Path, "//") {
-		return "must not start with '//'"
+		return aierr.CodeInvalidValue, "must not start with '//'"
 	}
 	for segment := range strings.SplitSeq(u.Path, "/") {
 		if segment == "." || segment == ".." {
-			return "must not contain '.' or '..' path segments"
+			return aierr.CodeInvalidValue, "must not contain '.' or '..' path segments"
 		}
 	}
-	return ""
+	return "", ""
 }
 
-func resolveHeaders(src http.Header, auth *Auth, prefix string) (http.Header, []error) {
-	headers, seen, errs := copyHeaders(src, prefix)
+func resolveHeaders(src http.Header, auth *Auth) (http.Header, []aierr.FieldIssue) {
+	headers, seen, issues := copyHeaders(src)
 	if auth == nil {
-		return headers, errs
+		return headers, issues
 	}
-	errs = append(errs, authFieldErrors(auth, seen, prefix)...)
-	if len(errs) > 0 {
-		return nil, errs
+	issues = append(issues, authFieldIssues(auth, seen)...)
+	if len(issues) > 0 {
+		return nil, issues
 	}
 	headers.Set(auth.HeaderName, authHeaderValue(auth))
 	return headers, nil
 }
 
 // 按键名排序，使冲突错误的顺序稳定，并保留先出现的原始拼写。
-func copyHeaders(src http.Header, prefix string) (http.Header, map[string]string, []error) {
+func copyHeaders(src http.Header) (http.Header, map[string]string, []aierr.FieldIssue) {
 	headers := make(http.Header, len(src))
 	seen := make(map[string]string, len(src))
-	var errs []error
+	var issues []aierr.FieldIssue
 	for _, name := range slices.Sorted(maps.Keys(src)) {
-		if err := headerNameError(name, prefix); err != nil {
-			errs = append(errs, err)
+		if issue, ok := headerNameIssue(name); ok {
+			issues = append(issues, issue)
 			continue
 		}
 		key := strings.ToLower(name)
 		if first, exists := seen[key]; exists {
-			errs = append(errs, fmt.Errorf("%s.headers: duplicate header %q conflicts with %q", prefix, name, first))
+			issues = append(issues, aierr.FieldIssue{
+				Field:  "provider.headers",
+				Code:   aierr.CodeConflict,
+				Reason: fmt.Sprintf("duplicate header %q conflicts with %q", name, first),
+			})
 			continue
 		}
 		seen[key] = name
 		headers[http.CanonicalHeaderKey(name)] = slices.Clone(src[name])
 	}
-	return headers, seen, errs
+	return headers, seen, issues
 }
 
-func headerNameError(name, prefix string) error {
+func headerNameIssue(name string) (aierr.FieldIssue, bool) {
 	trimmed := strings.TrimSpace(name)
 	switch {
 	case trimmed == "":
-		return fmt.Errorf("%s.headers: header name must not be blank", prefix)
+		return aierr.FieldIssue{
+			Field:  "provider.headers",
+			Code:   aierr.CodeRequired,
+			Reason: "header name must not be blank",
+		}, true
 	case trimmed != name:
-		return fmt.Errorf("%s.headers[%q]: header name must not have leading or trailing whitespace", prefix, name)
+		return aierr.FieldIssue{
+			Field:  fmt.Sprintf("provider.headers[%q]", name),
+			Code:   aierr.CodeInvalidValue,
+			Reason: "header name must not have leading or trailing whitespace",
+		}, true
 	default:
-		return nil
+		return aierr.FieldIssue{}, false
 	}
 }
 
-func authFieldErrors(auth *Auth, seen map[string]string, prefix string) []error {
-	var errs []error
-	if reason := validateSpacing(auth.HeaderName); reason != "" {
-		errs = append(errs, fmt.Errorf("%s.auth.header_name: %s", prefix, reason))
+func authFieldIssues(auth *Auth, seen map[string]string) []aierr.FieldIssue {
+	var issues []aierr.FieldIssue
+	if code, reason := validateSpacing(auth.HeaderName); reason != "" {
+		issues = append(issues, fieldIssue("provider.auth.header_name", code, reason))
 	}
 	if auth.Prefix != strings.TrimSpace(auth.Prefix) {
-		errs = append(errs, fmt.Errorf("%s.auth.prefix: must not have leading or trailing whitespace", prefix))
+		issues = append(issues, aierr.FieldIssue{
+			Field:  "provider.auth.prefix",
+			Code:   aierr.CodeInvalidValue,
+			Reason: "must not have leading or trailing whitespace",
+		})
 	}
 	if strings.TrimSpace(auth.Value) == "" {
-		errs = append(errs, fmt.Errorf("%s.auth.value: must not be blank", prefix))
+		issues = append(issues, requiredIssue("provider.auth.value"))
 	}
 	if _, exists := seen[strings.ToLower(auth.HeaderName)]; exists {
-		errs = append(errs, fmt.Errorf("%s.auth: header %q is already configured in %s.headers", prefix, auth.HeaderName, prefix))
+		issues = append(issues, aierr.FieldIssue{
+			Field:  "provider.auth",
+			Code:   aierr.CodeConflict,
+			Reason: fmt.Sprintf("header %q is already configured in provider.headers", auth.HeaderName),
+		})
 	}
-	return errs
+	return issues
 }
 
 func authHeaderValue(auth *Auth) string {
@@ -212,13 +254,14 @@ func authHeaderValue(auth *Auth) string {
 	return auth.Prefix + " " + auth.Value
 }
 
-func validateSpacing(value string) string {
+func validateSpacing(value string) (string, string) {
 	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "must not be blank"
+	switch {
+	case trimmed == "":
+		return aierr.CodeRequired, "must not be blank"
+	case trimmed != value:
+		return aierr.CodeInvalidValue, "must not have leading or trailing whitespace"
+	default:
+		return "", ""
 	}
-	if trimmed != value {
-		return "must not have leading or trailing whitespace"
-	}
-	return ""
 }
