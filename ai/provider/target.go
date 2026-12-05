@@ -143,18 +143,26 @@ func validateRoutePath(raw string) string {
 }
 
 func resolveHeaders(src http.Header, auth *Auth, prefix string) (http.Header, []error) {
+	headers, seen, errs := copyHeaders(src, prefix)
+	if auth == nil {
+		return headers, errs
+	}
+	errs = append(errs, authFieldErrors(auth, seen, prefix)...)
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	headers.Set(auth.HeaderName, authHeaderValue(auth))
+	return headers, nil
+}
+
+// 按键名排序，使冲突错误的顺序稳定，并保留先出现的原始拼写。
+func copyHeaders(src http.Header, prefix string) (http.Header, map[string]string, []error) {
 	headers := make(http.Header, len(src))
 	seen := make(map[string]string, len(src))
 	var errs []error
-	// 固定错误顺序，并保留第一个冲突键的原始拼写。
 	for _, name := range slices.Sorted(maps.Keys(src)) {
-		trimmed := strings.TrimSpace(name)
-		if trimmed == "" {
-			errs = append(errs, fmt.Errorf("%s.headers: header name must not be blank", prefix))
-			continue
-		}
-		if trimmed != name {
-			errs = append(errs, fmt.Errorf("%s.headers[%q]: header name must not have leading or trailing whitespace", prefix, name))
+		if err := headerNameError(name, prefix); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		key := strings.ToLower(name)
@@ -165,10 +173,23 @@ func resolveHeaders(src http.Header, auth *Auth, prefix string) (http.Header, []
 		seen[key] = name
 		headers[http.CanonicalHeaderKey(name)] = slices.Clone(src[name])
 	}
-	if auth == nil {
-		return headers, errs
-	}
+	return headers, seen, errs
+}
 
+func headerNameError(name, prefix string) error {
+	trimmed := strings.TrimSpace(name)
+	switch {
+	case trimmed == "":
+		return fmt.Errorf("%s.headers: header name must not be blank", prefix)
+	case trimmed != name:
+		return fmt.Errorf("%s.headers[%q]: header name must not have leading or trailing whitespace", prefix, name)
+	default:
+		return nil
+	}
+}
+
+func authFieldErrors(auth *Auth, seen map[string]string, prefix string) []error {
+	var errs []error
 	if reason := validateSpacing(auth.HeaderName); reason != "" {
 		errs = append(errs, fmt.Errorf("%s.auth.header_name: %s", prefix, reason))
 	}
@@ -181,16 +202,14 @@ func resolveHeaders(src http.Header, auth *Auth, prefix string) (http.Header, []
 	if _, exists := seen[strings.ToLower(auth.HeaderName)]; exists {
 		errs = append(errs, fmt.Errorf("%s.auth: header %q is already configured in %s.headers", prefix, auth.HeaderName, prefix))
 	}
-	if len(errs) > 0 {
-		return nil, errs
-	}
+	return errs
+}
 
-	value := auth.Value
-	if auth.Prefix != "" {
-		value = auth.Prefix + " " + value
+func authHeaderValue(auth *Auth) string {
+	if auth.Prefix == "" {
+		return auth.Value
 	}
-	headers.Set(auth.HeaderName, value)
-	return headers, nil
+	return auth.Prefix + " " + auth.Value
 }
 
 func validateSpacing(value string) string {
