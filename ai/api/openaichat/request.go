@@ -23,10 +23,12 @@ type wireStreamOptions struct {
 
 // wireRequest 表示 POST 到 Chat Completions 端点的顶层 JSON 请求体。
 // Stream 不加 omitempty，确保非流式调用显式输出 "stream": false；
-// StreamOptions 加 omitempty，在非流式或显式关闭时不输出该字段。
+// Tools、ToolChoice、StreamOptions 加 omitempty，未指定时不输出对应字段。
 type wireRequest struct {
 	Model         string             `json:"model"`
 	Messages      []wireMessage      `json:"messages"`
+	Tools         []wireTool         `json:"tools,omitempty"`
+	ToolChoice    any                `json:"tool_choice,omitempty"`
 	Stream        bool               `json:"stream"`
 	StreamOptions *wireStreamOptions `json:"stream_options,omitempty"`
 }
@@ -48,7 +50,7 @@ func requestError(kind aierr.Kind, op string, target provider.Target, model, mes
 }
 
 // buildWireRequest 在不创建 HTTP 对象的前提下，校验 Target 与 Request 的一致性并组装原生 JSON 请求结构。
-func buildWireRequest(target provider.Target, req chat.Request, stream bool, includeUsage bool) (wireRequest, error) {
+func buildWireRequest(target provider.Target, req chat.Request, stream bool, opts Options) (wireRequest, error) {
 	const op = "openaichat.buildWireRequest"
 
 	if target.Operation != provider.OperationChat {
@@ -85,26 +87,38 @@ func buildWireRequest(target provider.Target, req chat.Request, stream bool, inc
 		return wireRequest{}, requestError(kind, op, target, req.Model, reason, nil)
 	}
 
-	wireReq := wireRequest{
-		Model:    req.Model,
-		Messages: msgs,
-		Stream:   stream,
+	tools, kind, reason := convertTools(req.Tools, opts.SupportsStrictTools)
+	if kind != "" {
+		return wireRequest{}, requestError(kind, op, target, req.Model, reason, nil)
 	}
-	if stream && includeUsage {
+
+	toolChoice, kind, reason := convertToolChoice(req.ToolChoice)
+	if kind != "" {
+		return wireRequest{}, requestError(kind, op, target, req.Model, reason, nil)
+	}
+
+	wireReq := wireRequest{
+		Model:      req.Model,
+		Messages:   msgs,
+		Tools:      tools,
+		ToolChoice: toolChoice,
+		Stream:     stream,
+	}
+	if stream && resolveIncludeStreamUsage(opts) {
 		wireReq.StreamOptions = &wireStreamOptions{IncludeUsage: true}
 	}
 	return wireReq, nil
 }
 
 // newHTTPRequest 将原生请求序列化为 JSON，并绑定 context、目标 Endpoint 与深拷贝隔离的请求头，生成可直接发送的 *http.Request。
-func newHTTPRequest(ctx context.Context, target provider.Target, req chat.Request, stream bool, includeUsage bool) (*http.Request, error) {
+func newHTTPRequest(ctx context.Context, target provider.Target, req chat.Request, stream bool, opts Options) (*http.Request, error) {
 	const op = "openaichat.newHTTPRequest"
 
 	if ctx == nil {
 		return nil, requestError(aierr.KindValidation, op, target, req.Model, "context must not be nil", nil)
 	}
 
-	payload, err := buildWireRequest(target, req, stream, includeUsage)
+	payload, err := buildWireRequest(target, req, stream, opts)
 	if err != nil {
 		return nil, err
 	}

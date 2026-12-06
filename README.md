@@ -6,7 +6,7 @@
 
 sion-core 分为两个模块：**ai 负责调用模型，agent 负责使用模型和工具完成多轮运行。** 调用方用 SDK 提供的方法组织 System Prompt、消息、图片、工具和参数，获得统一的结果、事件与 usage；需要自动执行循环时，再组合 Agent Runtime。
 
-当前已按下面的目录创建源码骨架，并初始化 `github.com/SIONLabx/sion-core` 模块，使用 Go 1.25。目前已落地第一阶段完整调用链与第二阶段流式文本链路（`ai` 门面、`ai/chat` 消息与流契约、`ai/usage`、`ai/provider`、`ai/aierr`、`ai/api`、`ai/internal/sse` 以及 `ai/api/openaichat` SSE 流式适配器，对应 `T01—T12 + E01`）；工具声明与两轮历史、其余多协议适配器、图片生成与 `agent` 运行时按任务路线逐项推进。
+当前已按下面的目录创建源码骨架，并初始化 `github.com/SIONLabx/sion-core` 模块，使用 Go 1.25。目前已落地第一阶段完整调用链与第二阶段流式文本及工具声明链路（`ai` 门面、`ai/chat` 消息/工具声明与流契约、`ai/usage`、`ai/provider`、`ai/aierr`、`ai/api`、`ai/internal/sse` 以及 `ai/api/openaichat` SSE 流式适配器，对应 `T01—T13 + E01`）；工具调用两轮历史、参数流拼接、其余多协议适配器、图片生成与 `agent` 运行时按任务路线逐项推进。
 
 ## 模块概览
 

@@ -26,8 +26,8 @@ var _ api.Chat = (*Adapter)(nil)
 // Adapter 实现 Chat Completions 协议的 api.Chat 接口。
 // 实例本身不保存任何单次请求状态，可在多次调用与多个 goroutine 间安全复用。
 type Adapter struct {
-	httpClient         api.HTTPDoer
-	includeStreamUsage bool
+	httpClient api.HTTPDoer
+	opts       Options
 }
 
 // isNilHTTPClient 判断注入的 HTTPDoer 是否为空接口或持有空指针的 *http.Client。
@@ -54,8 +54,8 @@ func NewAdapterWithOptions(httpClient api.HTTPDoer, opts Options) *Adapter {
 		httpClient = &http.Client{}
 	}
 	return &Adapter{
-		httpClient:         httpClient,
-		includeStreamUsage: resolveIncludeStreamUsage(opts),
+		httpClient: httpClient,
+		opts:       cloneOptions(opts),
 	}
 }
 
@@ -96,7 +96,7 @@ func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.R
 
 	streamCtx, cancel := context.WithCancel(ctx)
 
-	httpReq, err := newHTTPRequest(streamCtx, target, req, true, a.includeStreamUsage)
+	httpReq, err := newHTTPRequest(streamCtx, target, req, true, a.opts)
 	if err != nil {
 		cancel()
 		return nil, err
