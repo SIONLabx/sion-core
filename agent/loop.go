@@ -1,9 +1,10 @@
-// 模型 → 工具 → 模型循环及终止判断。
+// 模型 → 工具 → 模型循环、生命周期事件发射与终止判断。
 
 package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -18,7 +19,7 @@ func (a *Agent) executorOrEmpty() *Executor {
 	return &Executor{}
 }
 
-// runLoop 执行顺序的“模型 → 工具 → 模型”循环，在明确预算、取消与完整性边界处停止。
+// runLoop 执行顺序的“模型 → 工具 → 模型”循环，在明确预算、取消与完整性边界处停止，并按顺序发射成对闭合的生命周期事件。
 func (a *Agent) runLoop(
 	ctx context.Context,
 	state *runState,
@@ -28,17 +29,40 @@ func (a *Agent) runLoop(
 	const op = "agent.Agent.Run"
 	exec := a.executorOrEmpty()
 
+	state.emit(ctx, opts.observer, Event{
+		Kind:     EventRunStarted,
+		Provider: origReq.Provider,
+		Model:    origReq.Model,
+	})
+
+	finishRun := func(reason StopReason, runErr error) (RunResult, error) {
+		res := state.buildResult(reason)
+		usageCopy := res.Usage
+		state.emit(ctx, opts.observer, Event{
+			Kind:           EventRunEnded,
+			Provider:       origReq.Provider,
+			Model:          origReq.Model,
+			StopReason:     res.StopReason,
+			Usage:          &usageCopy,
+			ToolKnownUsage: res.ToolKnownUsage,
+			ModelCallCount: res.ModelCallCount,
+			ToolCallCount:  res.ToolCallCount,
+			Err:            runErr,
+		})
+		return res, runErr
+	}
+
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return state.buildResult(classifyContextError(ctxErr)), ctxErr
+			return finishRun(classifyContextError(ctxErr), ctxErr)
 		}
 		if state.modelCallCount >= opts.maxModelCalls {
-			return state.buildResult(StopReasonMaxModelCalls), nil
+			return finishRun(StopReasonMaxModelCalls, nil)
 		}
 
 		callReq := state.nextRequest()
 		if err := callReq.Validate(); err != nil {
-			return state.buildResult(StopReasonInvalidModelOutput), &aierr.Error{
+			outErr := &aierr.Error{
 				Kind:       aierr.KindValidation,
 				Op:         op,
 				ProviderID: origReq.Provider,
@@ -47,12 +71,46 @@ func (a *Agent) runLoop(
 				Message:    "invalid derived chat request",
 				Err:        err,
 			}
+			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 
 		state.partialResponse = nil
 		state.modelCallCount++
 		modelCallIdx := state.modelCallCount
 		state.beginModelCall(modelCallIdx, callReq.Model)
+		turnToolsCompleted := 0
+
+		state.emit(ctx, opts.observer, Event{
+			Kind:      EventTurnStarted,
+			TurnIndex: modelCallIdx,
+			Provider:  callReq.Provider,
+			Model:     callReq.Model,
+		})
+
+		emitTurnEnded := func(turnResp *chat.Response, partialResp *chat.Response, turnErr error) {
+			var callUsage *CallUsageRecord
+			if modelCallIdx > 0 && modelCallIdx <= len(state.callUsages) {
+				rec := cloneCallUsageRecord(state.callUsages[modelCallIdx-1])
+				callUsage = &rec
+			}
+			model := callReq.Model
+			if turnResp != nil && turnResp.Model != "" {
+				model = turnResp.Model
+			} else if partialResp != nil && partialResp.Model != "" {
+				model = partialResp.Model
+			}
+			state.emit(ctx, opts.observer, Event{
+				Kind:            EventTurnEnded,
+				TurnIndex:       modelCallIdx,
+				Provider:        callReq.Provider,
+				Model:           model,
+				Response:        turnResp,
+				PartialResponse: partialResp,
+				CallUsage:       callUsage,
+				TurnToolCount:   turnToolsCompleted,
+				Err:             turnErr,
+			})
+		}
 
 		resp, err := a.caller.Chat(ctx, callReq)
 		if err != nil {
@@ -61,14 +119,16 @@ func (a *Agent) runLoop(
 				state.partialResponse = &cleanedPartial
 			}
 			stopReason, outErr := classifyCallError(ctx, err)
-			return state.buildResult(stopReason), outErr
+			emitTurnEnded(nil, state.partialResponse, outErr)
+			return finishRun(stopReason, outErr)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			cleanedPartial := state.finalizeModelCall(modelCallIdx, &resp, false, ctxErr)
 			if hasPartialResponseData(cleanedPartial) {
 				state.partialResponse = &cleanedPartial
 			}
-			return state.buildResult(classifyContextError(ctxErr)), ctxErr
+			emitTurnEnded(nil, state.partialResponse, ctxErr)
+			return finishRun(classifyContextError(ctxErr), ctxErr)
 		}
 
 		clonedResp := state.finalizeModelCall(modelCallIdx, &resp, true, nil)
@@ -80,27 +140,34 @@ func (a *Agent) runLoop(
 				clonedResp.Message.Validate() == nil {
 				state.messages = append(state.messages, cloneMessage(*clonedResp.Message))
 			}
-			return state.buildResult(StopReasonOutputLimit), nil
+			emitTurnEnded(&clonedResp, nil, nil)
+			return finishRun(StopReasonOutputLimit, nil)
 		}
 
 		if clonedResp.FinishReason == chat.FinishReasonContentFilter {
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+			outErr := invalidModelOutputError(
 				op, origReq, &clonedResp, "assistant output stopped by content_filter",
 				nil,
 			)
+			emitTurnEnded(&clonedResp, nil, outErr)
+			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 
 		if clonedResp.Message == nil || clonedResp.Message.Role != chat.RoleAssistant || len(clonedResp.Message.Content) == 0 {
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+			outErr := invalidModelOutputError(
 				op, origReq, &clonedResp, "assistant response is missing valid assistant message content",
 				nil,
 			)
+			emitTurnEnded(&clonedResp, nil, outErr)
+			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 		if err := clonedResp.Message.Validate(); err != nil {
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+			outErr := invalidModelOutputError(
 				op, origReq, &clonedResp, fmt.Sprintf("assistant response contains invalid message: %v", err),
 				err,
 			)
+			emitTurnEnded(&clonedResp, nil, outErr)
+			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 
 		toolCalls := extractToolCalls(clonedResp.Message.Content)
@@ -108,53 +175,92 @@ func (a *Agent) runLoop(
 		switch clonedResp.FinishReason {
 		case chat.FinishReasonStop:
 			if len(toolCalls) > 0 {
-				return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+				outErr := invalidModelOutputError(
 					op, origReq, &clonedResp, "finish_reason is stop but assistant message contains unexpected tool_call blocks",
 					nil,
 				)
+				emitTurnEnded(&clonedResp, nil, outErr)
+				return finishRun(StopReasonInvalidModelOutput, outErr)
 			}
 			state.messages = append(state.messages, cloneMessage(*clonedResp.Message))
-			return state.buildResult(StopReasonCompleted), nil
+			emitTurnEnded(&clonedResp, nil, nil)
+			return finishRun(StopReasonCompleted, nil)
 
 		case chat.FinishReasonToolCalls:
 			if len(toolCalls) == 0 {
-				return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+				outErr := invalidModelOutputError(
 					op, origReq, &clonedResp, "finish_reason is tool_calls but assistant message contains no tool_call blocks",
 					nil,
 				)
+				emitTurnEnded(&clonedResp, nil, outErr)
+				return finishRun(StopReasonInvalidModelOutput, outErr)
 			}
 			if dupReason := checkAndRecordToolCallIDs(state.seenToolCallIDs, toolCalls); dupReason != "" {
-				return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+				outErr := invalidModelOutputError(
 					op, origReq, &clonedResp, dupReason, nil,
 				)
+				emitTurnEnded(&clonedResp, nil, outErr)
+				return finishRun(StopReasonInvalidModelOutput, outErr)
 			}
 
 			state.messages = append(state.messages, cloneMessage(*clonedResp.Message))
 
 			// 若模型调用预算已经耗尽，执行完工具也无法继续请求模型，直接保留待处理工具并停止。
 			if state.modelCallCount >= opts.maxModelCalls {
-				return state.buildResult(StopReasonMaxModelCalls), nil
+				emitTurnEnded(&clonedResp, nil, nil)
+				return finishRun(StopReasonMaxModelCalls, nil)
 			}
 
 			// 仅计划实际调用本地 Handler 的工具消耗工具预算；若剩余预算不足以容纳整批，整批不开始。
 			plannedHandlers := exec.CountExecutableCalls(toolCalls)
 			if state.toolCallCount+plannedHandlers > opts.maxToolCalls {
-				return state.buildResult(StopReasonMaxToolCalls), nil
+				emitTurnEnded(&clonedResp, nil, nil)
+				return finishRun(StopReasonMaxToolCalls, nil)
 			}
 
 			for i := range toolCalls {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return state.buildResult(classifyContextError(ctxErr)), ctxErr
+					emitTurnEnded(&clonedResp, nil, ctxErr)
+					return finishRun(classifyContextError(ctxErr), ctxErr)
 				}
 
-				outcome, execErr := exec.Execute(ctx, toolCalls[i])
+				tc := toolCalls[i]
+				toolStarted := false
+				outcome, execErr := exec.executeWithHooks(ctx, tc, func(validatedArgs json.RawMessage) {
+					toolStarted = true
+					state.emit(ctx, opts.observer, Event{
+						Kind:          EventToolStarted,
+						TurnIndex:     modelCallIdx,
+						ToolCallID:    tc.ID,
+						ToolName:      tc.Name,
+						ToolArguments: validatedArgs,
+					})
+				})
 				if outcome.Executed {
 					state.toolCallCount++
 				}
 				state.recordToolUsage(modelCallIdx, outcome)
 				if execErr != nil {
 					stopReason, outErr := classifyToolExecError(ctx, execErr)
-					return state.buildResult(stopReason), outErr
+					if toolStarted {
+						var abortedRes *ToolResult
+						if outcome.Result.Usage != nil {
+							resCopy := outcome.Result
+							abortedRes = &resCopy
+						}
+						state.emit(ctx, opts.observer, Event{
+							Kind:         EventToolEnded,
+							TurnIndex:    modelCallIdx,
+							ToolCallID:   tc.ID,
+							ToolName:     tc.Name,
+							ToolResult:   abortedRes,
+							ToolExecuted: boolPtr(true),
+							ToolIsError:  boolPtr(true),
+							Err:          outErr,
+						})
+					}
+					emitTurnEnded(&clonedResp, nil, outErr)
+					return finishRun(stopReason, outErr)
 				}
 
 				state.toolResults = append(state.toolResults, ToolCallRecord{
@@ -166,13 +272,29 @@ func (a *Agent) runLoop(
 					Executed:       outcome.Executed,
 				})
 				state.messages = append(state.messages, cloneMessage(outcome.Message))
+				turnToolsCompleted++
+
+				resSnapshot := outcome.Result
+				state.emit(ctx, opts.observer, Event{
+					Kind:         EventToolEnded,
+					TurnIndex:    modelCallIdx,
+					ToolCallID:   outcome.ToolCallID,
+					ToolName:     outcome.ToolName,
+					ToolResult:   &resSnapshot,
+					ToolExecuted: boolPtr(outcome.Executed),
+					ToolIsError:  boolPtr(outcome.Result.IsError),
+				})
 			}
 
+			emitTurnEnded(&clonedResp, nil, nil)
+
 		default:
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
+			outErr := invalidModelOutputError(
 				op, origReq, &clonedResp, fmt.Sprintf("unhandled model finish_reason %q", clonedResp.FinishReason),
 				nil,
 			)
+			emitTurnEnded(&clonedResp, nil, outErr)
+			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 	}
 }

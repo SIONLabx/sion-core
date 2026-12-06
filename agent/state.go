@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -17,6 +18,8 @@ import (
 
 // runState 保存单次 Agent.Run 内部私有的可变运行状态，绝不挂在共享 Agent 或 ModelCaller 上。
 type runState struct {
+	runID           string
+	eventSeq        int64
 	model           string
 	provider        string
 	messages        []chat.Message
@@ -31,7 +34,7 @@ type runState struct {
 	toolCallCount   int
 }
 
-func newRunState(req chat.Request, tools []chat.Tool) *runState {
+func newRunState(runID string, req chat.Request, tools []chat.Tool) *runState {
 	seenIDs := make(map[string]struct{})
 	for i := range req.Messages {
 		msg := &req.Messages[i]
@@ -47,12 +50,24 @@ func newRunState(req chat.Request, tools []chat.Tool) *runState {
 	}
 
 	return &runState{
+		runID:           runID,
 		model:           req.Model,
 		provider:        req.Provider,
 		messages:        cloneMessages(req.Messages),
 		tools:           cloneTools(tools),
 		seenToolCallIDs: seenIDs,
 	}
+}
+
+// emit 为事件分配本次运行内严格单调递增的序号，并在配置了 Observer 时传入深拷贝只读快照。
+func (s *runState) emit(ctx context.Context, observer Observer, ev Event) {
+	s.eventSeq++
+	if observer == nil {
+		return
+	}
+	ev.RunID = s.runID
+	ev.Sequence = s.eventSeq
+	observer(ctx, cloneEvent(ev))
 }
 
 func (s *runState) nextRequest() chat.Request {
@@ -162,6 +177,7 @@ func (s *runState) buildResult(reason StopReason) RunResult {
 	callUsages := cloneCallUsageRecords(s.callUsages)
 	toolUsages := cloneToolUsageRecords(s.toolUsages)
 	return RunResult{
+		RunID:           s.runID,
 		StopReason:      reason,
 		LastResponse:    lastResp,
 		PartialResponse: partialResp,

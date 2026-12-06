@@ -30,12 +30,17 @@ type RunOptions struct {
 	// nil 表示不额外附加超时（仅受传入 ctx 控制）；
 	// 非 nil 时必须严格大于 0，并与外部 ctx 的截止时间自动取更早者。
 	Timeout *time.Duration
+
+	// Observer 可选接收本次运行期间同步发出的 Run/Turn/Tool 生命周期事件快照。
+	// nil 表示不观察；RunInput.Options.Observer 非 nil 时覆盖 Config.DefaultOptions.Observer。
+	Observer Observer
 }
 
 type resolvedRunOptions struct {
 	maxModelCalls int
 	maxToolCalls  int
 	timeout       *time.Duration
+	observer      Observer
 }
 
 // IntPtr 返回 v 的独立指针副本，方便调用方显式指定整型预算配置。
@@ -69,6 +74,7 @@ func cloneRunOptions(opts RunOptions) RunOptions {
 		MaxModelCalls: cloneIntPtr(opts.MaxModelCalls),
 		MaxToolCalls:  cloneIntPtr(opts.MaxToolCalls),
 		Timeout:       cloneDurationPtr(opts.Timeout),
+		Observer:      opts.Observer,
 	}
 }
 
@@ -120,9 +126,15 @@ func resolveRunOptions(defaults, override RunOptions) resolvedRunOptions {
 		timeout = cloneDurationPtr(override.Timeout)
 	}
 
+	observer := defaults.Observer
+	if override.Observer != nil {
+		observer = override.Observer
+	}
+
 	return resolvedRunOptions{
 		maxModelCalls: maxModelCalls,
 		maxToolCalls:  maxToolCalls,
 		timeout:       timeout,
+		observer:      observer,
 	}
 }

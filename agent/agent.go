@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 
 	"github.com/SIONLabx/sion-core/ai/aierr"
 	"github.com/SIONLabx/sion-core/ai/chat"
@@ -24,6 +25,10 @@ type Config struct {
 
 // RunInput 表示单次 Agent.Run 的输入请求与当次覆盖配置。
 type RunInput struct {
+	// RunID 可选指定本次运行的稳定标识，用于将同步观察事件与最终 RunResult 关联。
+	// 为空字符串时由 SDK 自动生成；显式传入时不得为纯空白字符串。
+	RunID string
+
 	// Request 复用统一对话请求（模型、入口与初始消息历史）。
 	// Request.Tools 与 Request.ToolChoice 必须为空：Agent 的工具声明将在注册可执行工具时统一派生。
 	Request chat.Request
@@ -99,6 +104,13 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	}
 
 	var issues []aierr.FieldIssue
+	if input.RunID != "" && strings.TrimSpace(input.RunID) == "" {
+		issues = append(issues, aierr.FieldIssue{
+			Field:  "run_id",
+			Code:   aierr.CodeInvalidValue,
+			Reason: "must not be whitespace-only when explicitly set",
+		})
+	}
 	issues = append(issues, validateRunOptions(input.Options, "options")...)
 	if len(input.Request.Tools) > 0 {
 		issues = append(issues, aierr.FieldIssue{
@@ -146,11 +158,16 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 		defer cancel()
 	}
 
+	runID := input.RunID
+	if runID == "" {
+		runID = generateRunID()
+	}
+
 	var tools []chat.Tool
 	if a.executor != nil {
 		tools = a.executor.Declarations()
 	}
-	state := newRunState(input.Request, tools)
+	state := newRunState(runID, input.Request, tools)
 
 	return a.runLoop(runCtx, state, opts, input.Request)
 }

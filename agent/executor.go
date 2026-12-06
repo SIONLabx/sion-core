@@ -189,6 +189,14 @@ func (e *Executor) CountExecutableCalls(calls []chat.ToolCall) int {
 // 未知工具、不完整参数和 Schema 失败返回 Executed=false 的错误结果，且 err 为 nil。
 // context 取消、超时，以及 Handler 返回的取消或超时，直接作为 error 返回，不伪装成工具业务失败。
 func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOutcome, error) {
+	return e.executeWithHooks(ctx, call, nil)
+}
+
+func (e *Executor) executeWithHooks(
+	ctx context.Context,
+	call chat.ToolCall,
+	onBeforeHandler func(validatedArgs json.RawMessage),
+) (ToolCallOutcome, error) {
 	const op = "agent.Executor.Execute"
 
 	if ctx == nil {
@@ -217,7 +225,11 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 		return failureOutcome(call, err.Error())
 	}
 
-	res, runErr := tool.handler(ctx, call.ID, bytes.Clone(call.Arguments))
+	argsCopy := bytes.Clone(call.Arguments)
+	if onBeforeHandler != nil {
+		onBeforeHandler(bytes.Clone(argsCopy))
+	}
+	res, runErr := tool.handler(ctx, call.ID, argsCopy)
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || ctx.Err() != nil {
 			var cleanUsage *usage.Usage

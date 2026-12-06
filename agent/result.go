@@ -96,6 +96,7 @@ type ToolCallRecord struct {
 // RunResult 保存一次 Agent.Run 停止时的完整或部分运行结果快照。
 // 当运行中途因取消、超时、预算上限、模型错误或异常模型输出停止时，仍会返回已产生的历史拷贝、工具结果、计数、逐次与汇总用量以及 PartialResponse。
 type RunResult struct {
+	RunID           string            `json:"run_id,omitempty"`           // 本次运行的稳定标识（与 Observer 收到的所有 Event.RunID 一致）
 	StopReason      StopReason        `json:"stop_reason"`                // 本次运行停止的确切原因
 	LastResponse    *chat.Response    `json:"last_response,omitempty"`    // 最近一次完整返回的模型响应（不保证是最终答案）
 	PartialResponse *chat.Response    `json:"partial_response,omitempty"` // 模型调用失败或中断时附带的部分响应快照（若存在）
