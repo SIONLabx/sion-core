@@ -18,11 +18,14 @@ const (
 	RoleTool      Role = "tool"
 )
 
-var RoleSet = map[Role]bool{
-	RoleUser:      true,
-	RoleAssistant: true,
-	RoleSystem:    true,
-	RoleTool:      true,
+// isValidRole 判断角色是否属于统一消息允许的角色枚举（纯函数无全局可变状态）。
+func isValidRole(r Role) bool {
+	switch r {
+	case RoleUser, RoleAssistant, RoleSystem, RoleTool:
+		return true
+	default:
+		return false
+	}
 }
 
 // Message 表示一条消息，包含角色和有序的内容块。
@@ -35,25 +38,20 @@ type Message struct {
 func (m *Message) Validate() error {
 	var isEmpty = true
 	var errs []error
-	if _, ok := RoleSet[m.Role]; !ok {
-		// 角色不合法
+	if !isValidRole(m.Role) {
 		errs = append(errs, fmt.Errorf("invalid role: %s", m.Role))
 	}
-	// 验证内容块合法性
 	for idx, content := range m.Content {
 		if content.Text != "" {
 			isEmpty = false
 		}
 		if err := content.Validate(); err != nil {
-			// 内容块不合法
 			errs = append(errs, fmt.Errorf("message(role=%s).content[%d]: %w", m.Role, idx, err))
 		}
 	}
 	if len(errs) > 0 {
-		// 错误合并返回
 		return errors.Join(errs...)
 	}
-	// 消息内容为空,也报错，理论上不应该出现这种情况
 	if len(m.Content) == 0 || isEmpty {
 		return fmt.Errorf("message(role=%s) is empty", m.Role)
 	}
@@ -65,7 +63,6 @@ func NewMessage(role Role, content ...ContentBlock) (Message, error) {
 		Role:    role,
 		Content: append([]ContentBlock{}, content...),
 	}
-	// 验证消息合法性
 	if err := msg.Validate(); err != nil {
 		return Message{}, err
 	}

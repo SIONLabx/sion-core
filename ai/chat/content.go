@@ -11,8 +11,13 @@ const (
 	ContentText ContentType = "text" // 文本
 )
 
-var contentTypeSet = map[ContentType]bool{
-	ContentText: true,
+func isValidContentType(t ContentType) bool {
+	switch t {
+	case ContentText:
+		return true
+	default:
+		return false
+	}
 }
 
 // ContentBlock 表示一条消息中的一块内容。
@@ -23,9 +28,7 @@ type ContentBlock struct {
 
 // Validate 验证内容块合法性
 func (c *ContentBlock) Validate() error {
-	// 如果不在指定范围内的类型，则返回错误
-	// TODO：后续可能校验内容是否符合类型要求
-	if _, ok := contentTypeSet[c.Type]; !ok {
+	if !isValidContentType(c.Type) {
 		return fmt.Errorf("invalid content type: %s", c.Type)
 	}
 	return nil

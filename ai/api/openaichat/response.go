@@ -1,4 +1,4 @@
-// OpenAI Chat Completions 的完整结果、usage、结束原因与原生错误转换。
+// OpenAI Chat Completions 的共享响应辅助：usage、结束原因、请求标识与原生错误转换。
 
 package openaichat
 
@@ -17,35 +17,6 @@ import (
 	"github.com/SIONLabx/sion-core/ai/provider"
 	"github.com/SIONLabx/sion-core/ai/usage"
 )
-
-// wireChatResponse 表示 Chat Completions 非流式 2xx 响应的顶层 JSON 结构。
-// Usage 保留为 json.RawMessage，使回答与用量分开解码，避免仅 usage 异常导致可用回答丢失。
-type wireChatResponse struct {
-	ID      string          `json:"id"`
-	Model   string          `json:"model"`
-	Choices []wireChoice    `json:"choices"`
-	Usage   json.RawMessage `json:"usage"`
-}
-
-// wireChoice 表示单个候选生成结果。
-// Message 与 FinishReason 使用指针区分字段缺失/null 与实际返回的对象或字符串。
-type wireChoice struct {
-	Index        int                  `json:"index"`
-	Message      *wireResponseMessage `json:"message"`
-	FinishReason *string              `json:"finish_reason"`
-}
-
-// wireResponseMessage 表示候选中的 assistant 消息，并探测当前阶段尚未接入的协议字段。
-type wireResponseMessage struct {
-	Role             string          `json:"role"`
-	Content          json.RawMessage `json:"content"`
-	Refusal          *string         `json:"refusal"`
-	ToolCalls        json.RawMessage `json:"tool_calls"`
-	FunctionCall     json.RawMessage `json:"function_call"`
-	ReasoningContent json.RawMessage `json:"reasoning_content"`
-	Reasoning        json.RawMessage `json:"reasoning"`
-	Audio            json.RawMessage `json:"audio"`
-}
 
 // wireErrorEnvelope 表示 OpenAI 兼容接口常见的 {"error": {...}} 错误信封。
 type wireErrorEnvelope struct {
@@ -127,7 +98,7 @@ func extractUpstreamCode(rawCode json.RawMessage, fallbackType string) string {
 
 // parseHTTPError 将非 2xx HTTP 响应还原为 KindHTTP 错误，即使响应体不是合法 JSON 也保住状态码与 RequestID。
 func parseHTTPError(statusCode int, requestID string, body []byte, target provider.Target, reqModel string) error {
-	const op = "openaichat.parseHTTPResponse"
+	const op = "openaichat.parseHTTPError"
 
 	var (
 		upstreamCode string
@@ -212,61 +183,6 @@ func hasReasoningContent(raw json.RawMessage) bool {
 		return text != ""
 	}
 	return true
-}
-
-// parseAssistantMessage 拦截当前阶段尚未支持的工具调用、推理块、拒绝与非文本内容，并构造统一的 *chat.Message。
-func parseAssistantMessage(msg *wireResponseMessage, finish chat.FinishReason) (*chat.Message, aierr.Kind, string) {
-	if msg == nil {
-		return nil, aierr.KindDecode, "response choice is missing message"
-	}
-	if msg.Role != "" && msg.Role != string(chat.RoleAssistant) {
-		return nil, aierr.KindDecode, fmt.Sprintf("unexpected response message role %q", msg.Role)
-	}
-
-	if hasToolCalls(msg.ToolCalls) || !isNullOrEmptyJSON(msg.FunctionCall) {
-		return nil, aierr.KindUnsupported, "tool calls in response are not supported yet"
-	}
-	if hasReasoningContent(msg.ReasoningContent) || hasReasoningContent(msg.Reasoning) {
-		return nil, aierr.KindUnsupported, "reasoning content in response is not supported yet"
-	}
-	if msg.Refusal != nil && *msg.Refusal != "" {
-		return nil, aierr.KindUnsupported, "refusal content in response is not supported yet"
-	}
-	if !isNullOrEmptyJSON(msg.Audio) {
-		return nil, aierr.KindUnsupported, "audio content in response is not supported yet"
-	}
-
-	trimmed := bytes.TrimSpace(msg.Content)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		if finish == chat.FinishReasonContentFilter {
-			return nil, "", ""
-		}
-		return nil, aierr.KindDecode, "assistant message content is null"
-	}
-	if trimmed[0] != '"' {
-		return nil, aierr.KindUnsupported, "non-string assistant message content is not supported yet"
-	}
-
-	var text string
-	if err := json.Unmarshal(trimmed, &text); err != nil {
-		return nil, aierr.KindDecode, "failed to decode assistant message content"
-	}
-	if text == "" {
-		if finish == chat.FinishReasonContentFilter {
-			return nil, "", ""
-		}
-		return nil, aierr.KindDecode, "assistant message content is empty"
-	}
-
-	block, err := chat.NewContentBlock(chat.ContentText, text)
-	if err != nil {
-		return nil, aierr.KindDecode, "invalid assistant content block"
-	}
-	assistantMsg, err := chat.NewMessage(chat.RoleAssistant, block)
-	if err != nil {
-		return nil, aierr.KindDecode, "invalid assistant message"
-	}
-	return &assistantMsg, "", ""
 }
 
 func hasNonNullField(fields map[string]json.RawMessage, key string) bool {
@@ -384,75 +300,4 @@ func parseUsagePayload(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic, bo
 	}
 
 	return u, diags, true
-}
-
-// parseUsage 按 T02 统一口径独立解码非流式响应中的 usage。
-func parseUsage(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic) {
-	u, diags, _ := parseUsagePayload(raw)
-	return u, diags
-}
-
-// parseSuccessBody 解码 2xx JSON 响应体，校验单候选、结束原因与消息边界，并合并独立的 usage 解析结果。
-func parseSuccessBody(statusCode int, requestID string, body []byte, target provider.Target, reqModel string) (chat.Response, error) {
-	const op = "openaichat.parseHTTPResponse"
-
-	var wire wireChatResponse
-	if err := json.Unmarshal(body, &wire); err != nil {
-		return chat.Response{}, responseError(
-			aierr.KindDecode, op, statusCode, requestID, target, reqModel, "", "failed to decode response JSON", err,
-		)
-	}
-
-	if len(wire.Choices) == 0 {
-		return chat.Response{}, responseError(
-			aierr.KindDecode, op, statusCode, requestID, target, reqModel, "", "response contains no choices", nil,
-		)
-	}
-	if len(wire.Choices) > 1 {
-		return chat.Response{}, responseError(
-			aierr.KindUnsupported,
-			op,
-			statusCode,
-			requestID,
-			target,
-			reqModel,
-			"",
-			fmt.Sprintf("response with %d choices is not supported yet", len(wire.Choices)),
-			nil,
-		)
-	}
-
-	choice := wire.Choices[0]
-	finish, rawFinish, kind, reason := mapFinishReason(choice.FinishReason)
-	if kind != "" {
-		return chat.Response{}, responseError(kind, op, statusCode, requestID, target, reqModel, "", reason, nil)
-	}
-
-	msg, kind, reason := parseAssistantMessage(choice.Message, finish)
-	if kind != "" {
-		return chat.Response{}, responseError(kind, op, statusCode, requestID, target, reqModel, "", reason, nil)
-	}
-
-	u, diags := parseUsage(wire.Usage)
-
-	return chat.Response{
-		ID:              wire.ID,
-		RequestID:       requestID,
-		Model:           wire.Model,
-		Message:         msg,
-		FinishReason:    finish,
-		RawFinishReason: rawFinish,
-		Usage:           u,
-		Diagnostics:     diags,
-	}, nil
-}
-
-// parseHTTPResponse 是 Chat Completions 非流式响应解析入口：
-// 非 2xx 状态统一转成 KindHTTP 错误，2xx 状态校验并还原 chat.Response。
-func parseHTTPResponse(statusCode int, headers http.Header, body []byte, target provider.Target, reqModel string) (chat.Response, error) {
-	requestID := extractRequestID(headers)
-	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
-		return chat.Response{}, parseHTTPError(statusCode, requestID, body, target, reqModel)
-	}
-	return parseSuccessBody(statusCode, requestID, body, target, reqModel)
 }
