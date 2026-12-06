@@ -16,16 +16,18 @@ import (
 
 	"github.com/SIONLabx/sion-core/ai/aierr"
 	"github.com/SIONLabx/sion-core/ai/chat"
+	"github.com/SIONLabx/sion-core/ai/usage"
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
 // ToolCallOutcome 记录单次工具调用经查找、参数校验与（若通过）Handler 执行后的产物。
 type ToolCallOutcome struct {
-	ToolCallID string
-	ToolName   string
-	Result     ToolResult
-	Message    chat.Message
-	Executed   bool
+	ToolCallID       string
+	ToolName         string
+	Result           ToolResult
+	Message          chat.Message
+	Executed         bool
+	UsageDiagnostics []chat.Diagnostic
 }
 
 // Executor 持有冻结后的有序工具声明、预编译 Schema 与 Handler。
@@ -218,10 +220,17 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 	res, runErr := tool.handler(ctx, call.ID, bytes.Clone(call.Arguments))
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			var cleanUsage *usage.Usage
+			var usageDiags []chat.Diagnostic
+			if res.Usage != nil {
+				cleanUsage, usageDiags = sanitizeUsage(res.Usage)
+			}
 			executedOutcome := ToolCallOutcome{
-				ToolCallID: call.ID,
-				ToolName:   call.Name,
-				Executed:   true,
+				ToolCallID:       call.ID,
+				ToolName:         call.Name,
+				Result:           ToolResult{Usage: cleanUsage},
+				Executed:         true,
+				UsageDiagnostics: usageDiags,
 			}
 			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 				return executedOutcome, runErr
@@ -233,18 +242,24 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 		}
 		out := ErrorToolResult(runErr.Error())
 		out.Details = res.Details
+		out.Usage = res.Usage
 		res = out
 	}
 	if len(res.Content) == 0 {
 		res.Content = []chat.ContentBlock{{Type: chat.ContentText}}
 	}
 	res.Content = cloneContentBlocks(res.Content)
+	var usageDiags []chat.Diagnostic
+	if res.Usage != nil {
+		res.Usage, usageDiags = sanitizeUsage(res.Usage)
+	}
 	msg, err := res.ToChatMessage(call.ID)
 	if err != nil {
 		return ToolCallOutcome{
-				ToolCallID: call.ID,
-				ToolName:   call.Name,
-				Executed:   true,
+				ToolCallID:       call.ID,
+				ToolName:         call.Name,
+				Executed:         true,
+				UsageDiagnostics: usageDiags,
 			}, &aierr.Error{
 				Kind:    aierr.KindValidation,
 				Op:      op,
@@ -253,11 +268,12 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 			}
 	}
 	return ToolCallOutcome{
-		ToolCallID: call.ID,
-		ToolName:   call.Name,
-		Result:     res,
-		Message:    msg,
-		Executed:   true,
+		ToolCallID:       call.ID,
+		ToolName:         call.Name,
+		Result:           res,
+		Message:          msg,
+		Executed:         true,
+		UsageDiagnostics: usageDiags,
 	}, nil
 }
 

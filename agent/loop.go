@@ -52,25 +52,26 @@ func (a *Agent) runLoop(
 		state.partialResponse = nil
 		state.modelCallCount++
 		modelCallIdx := state.modelCallCount
+		state.beginModelCall(modelCallIdx, callReq.Model)
 
 		resp, err := a.caller.Chat(ctx, callReq)
 		if err != nil {
-			if hasPartialResponseData(resp) {
-				clonedPartial := cloneResponse(resp)
-				state.partialResponse = &clonedPartial
+			cleanedPartial := state.finalizeModelCall(modelCallIdx, &resp, false, err)
+			if hasPartialResponseData(cleanedPartial) {
+				state.partialResponse = &cleanedPartial
 			}
 			stopReason, outErr := classifyCallError(ctx, err)
 			return state.buildResult(stopReason), outErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			if hasPartialResponseData(resp) {
-				clonedPartial := cloneResponse(resp)
-				state.partialResponse = &clonedPartial
+			cleanedPartial := state.finalizeModelCall(modelCallIdx, &resp, false, ctxErr)
+			if hasPartialResponseData(cleanedPartial) {
+				state.partialResponse = &cleanedPartial
 			}
 			return state.buildResult(classifyContextError(ctxErr)), ctxErr
 		}
 
-		clonedResp := cloneResponse(resp)
+		clonedResp := state.finalizeModelCall(modelCallIdx, &resp, true, nil)
 		state.lastResponse = &clonedResp
 
 		if clonedResp.FinishReason == chat.FinishReasonLength {
@@ -150,6 +151,7 @@ func (a *Agent) runLoop(
 				if outcome.Executed {
 					state.toolCallCount++
 				}
+				state.recordToolUsage(modelCallIdx, outcome)
 				if execErr != nil {
 					stopReason, outErr := classifyToolExecError(ctx, execErr)
 					return state.buildResult(stopReason), outErr

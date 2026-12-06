@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 
 	"github.com/SIONLabx/sion-core/ai/chat"
+	"github.com/SIONLabx/sion-core/ai/usage"
 )
 
 // ToolHandler 是调用方提供的工具业务执行函数。
@@ -22,11 +23,13 @@ type Tool struct {
 }
 
 // ToolResult 表示一次工具执行产生的结果。
-// Content 与 IsError 可以回给模型；Details 只留给调用方、日志或界面，不进入对话历史。
+// Content 与 IsError 可以回给模型；Details 只留给调用方、日志或界面，不进入对话历史；
+// Usage 仅在工具内部另行发起模型或图片生成调用时由工具显式上报，独立汇总且不进入历史或主循环用量。
 type ToolResult struct {
 	Content []chat.ContentBlock
 	IsError bool
 	Details any
+	Usage   *usage.Usage
 }
 
 // TextToolResult 构造一条正常的单文本块工具结果。
