@@ -3,28 +3,31 @@
 package openaichat
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/SIONLabx/sion-core/ai/aierr"
 	"github.com/SIONLabx/sion-core/ai/api"
 	"github.com/SIONLabx/sion-core/ai/chat"
+	"github.com/SIONLabx/sion-core/ai/internal/sse"
 	"github.com/SIONLabx/sion-core/ai/provider"
 )
 
-// 编译期静态断言：确保 *Adapter 与 *singleResponseStream 满足公开流契约。
-var (
-	_ api.Chat    = (*Adapter)(nil)
-	_ chat.Stream = (*singleResponseStream)(nil)
-)
+// 编译期静态断言：确保 *Adapter 满足公开协议契约。
+var _ api.Chat = (*Adapter)(nil)
 
 // Adapter 实现 Chat Completions 协议的 api.Chat 接口。
 // 实例本身不保存任何单次请求状态，可在多次调用与多个 goroutine 间安全复用。
 type Adapter struct {
-	httpClient api.HTTPDoer
+	httpClient         api.HTTPDoer
+	includeStreamUsage bool
 }
 
 // isNilHTTPClient 判断注入的 HTTPDoer 是否为空接口或持有空指针的 *http.Client。
@@ -38,14 +41,22 @@ func isNilHTTPClient(httpClient api.HTTPDoer) bool {
 	return false
 }
 
-// NewAdapter 构造 Chat Completions 协议适配器。
+// NewAdapter 使用默认兼容选项构造 Chat Completions 协议适配器。
 // 当 httpClient 为 nil 时，一次性创建独立的默认 *http.Client（超时由每次调用的 ctx 控制），
 // 既避免每次请求重建客户端丢失连接池复用，也不依赖全局可变的 http.DefaultClient。
 func NewAdapter(httpClient api.HTTPDoer) *Adapter {
+	return NewAdapterWithOptions(httpClient, Options{})
+}
+
+// NewAdapterWithOptions 使用显式兼容配置构造 Chat Completions 协议适配器。
+func NewAdapterWithOptions(httpClient api.HTTPDoer, opts Options) *Adapter {
 	if isNilHTTPClient(httpClient) {
 		httpClient = &http.Client{}
 	}
-	return &Adapter{httpClient: httpClient}
+	return &Adapter{
+		httpClient:         httpClient,
+		includeStreamUsage: resolveIncludeStreamUsage(opts),
+	}
 }
 
 // transportError 统一构造 KindTransport 错误并保留底层原因链，使 errors.Is 可识别取消与超时。
@@ -53,9 +64,23 @@ func transportError(op string, statusCode int, requestID string, target provider
 	return responseError(aierr.KindTransport, op, statusCode, requestID, target, model, "", message, err)
 }
 
-// Stream 发起一次 Chat Completions 请求并返回可关闭的 chat.Stream。
-// 打开流之前失败（含本地校验失败、网络传输错误、取消以及非 2xx HTTP 状态）时返回 (nil, error)，
-// 且若已取得非 2xx 响应体会在本方法内当场读完并关闭；2xx 响应体的关闭所有权移交给返回的 Stream.Close。
+// isJSONMediaType 判断响应 Content-Type 是否为 JSON 媒体类型（用于识别 HTTP 200 非 SSE JSON 错误网关陷阱）。
+func isJSONMediaType(contentType string) bool {
+	if strings.TrimSpace(contentType) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		base, _, _ := strings.Cut(contentType, ";")
+		mediaType = strings.TrimSpace(base)
+	}
+	lower := strings.ToLower(mediaType)
+	return lower == "application/json" || strings.HasSuffix(lower, "+json")
+}
+
+// Stream 发起一次 Chat Completions SSE 流式请求并返回可关闭的 chat.Stream。
+// 打开流之前失败（含本地校验失败、网络传输错误、取消、非 2xx HTTP 状态，以及 HTTP 2xx 但返回非 SSE JSON）时返回 (nil, error)，
+// 且若已取得响应体会在本方法内当场读完并关闭；正常 SSE 响应体的生命周期移交给返回的 Stream.Close。
 func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.Request) (chat.Stream, error) {
 	const op = "openaichat.Adapter.Stream"
 
@@ -69,8 +94,11 @@ func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.R
 		return nil, transportError(op, 0, "", target, req.Model, "request canceled before send", err)
 	}
 
-	httpReq, err := newHTTPRequest(ctx, target, req, false)
+	streamCtx, cancel := context.WithCancel(ctx)
+
+	httpReq, err := newHTTPRequest(streamCtx, target, req, true, a.includeStreamUsage)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
@@ -79,25 +107,37 @@ func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.R
 		if httpResp != nil && httpResp.Body != nil {
 			_ = httpResp.Body.Close()
 		}
+		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, transportError(op, 0, "", target, req.Model, "http request canceled", ctxErr)
+		}
 		return nil, transportError(op, 0, "", target, req.Model, "http request failed", err)
 	}
 	if httpResp == nil || httpResp.Body == nil {
+		cancel()
 		return nil, transportError(op, 0, "", target, req.Model, "http client returned nil response or body", nil)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = httpResp.Body.Close()
+		cancel()
 		return nil, transportError(op, 0, "", target, req.Model, "request canceled during send", err)
 	}
+
+	requestID := extractRequestID(httpResp.Header)
 
 	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 		rawBody, readErr := io.ReadAll(httpResp.Body)
 		_ = httpResp.Body.Close()
+		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, transportError(op, httpResp.StatusCode, requestID, target, req.Model, "request canceled while reading error body", ctxErr)
+		}
 		if readErr != nil {
 			if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
 				return nil, transportError(
 					op,
 					httpResp.StatusCode,
-					extractRequestID(httpResp.Header),
+					requestID,
 					target,
 					req.Model,
 					"request canceled while reading error body",
@@ -109,7 +149,7 @@ func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.R
 					aierr.KindHTTP,
 					op,
 					httpResp.StatusCode,
-					extractRequestID(httpResp.Header),
+					requestID,
 					target,
 					req.Model,
 					"",
@@ -118,91 +158,60 @@ func (a *Adapter) Stream(ctx context.Context, target provider.Target, req chat.R
 				)
 			}
 		}
-		_, httpErr := parseHTTPResponse(httpResp.StatusCode, httpResp.Header, rawBody, target, req.Model)
-		return nil, httpErr
+		return nil, parseHTTPError(httpResp.StatusCode, requestID, rawBody, target, req.Model)
 	}
 
-	return &singleResponseStream{
-		statusCode: httpResp.StatusCode,
-		headers:    httpResp.Header,
-		body:       httpResp.Body,
-		target:     target,
-		reqModel:   req.Model,
-	}, nil
-}
-
-// singleResponseStream 将一次非流式 2xx HTTP 响应适配为单消费者的 chat.Stream。
-// Body 不在 Result 中提前关闭，统一由 Close 释放，使 api.Complete 能观察到关闭错误。
-type singleResponseStream struct {
-	statusCode int
-	headers    http.Header
-	body       io.ReadCloser
-	target     provider.Target
-	reqModel   string
-
-	done   bool
-	closed bool
-	resp   chat.Response
-	err    error
-}
-
-// Next 在非流式一次性 JSON 响应下不产出增量事件，直接返回 false。
-func (s *singleResponseStream) Next() bool {
-	return false
-}
-
-// Event 返回当前空事件占位结构（增量事件字段归属 T11/T12）。
-func (s *singleResponseStream) Event() chat.Event {
-	return chat.Event{}
-}
-
-// Result 读取完整响应体并调用 T07 解析为 chat.Response；结果会被缓存以支持幂等读取。
-func (s *singleResponseStream) Result() (chat.Response, error) {
-	const op = "openaichat.Stream.Result"
-
-	if s.done {
-		return s.resp, s.err
-	}
-	if s.closed {
-		s.done = true
-		s.err = transportError(
+	if isJSONMediaType(httpResp.Header.Get("Content-Type")) {
+		rawBody, readErr := io.ReadAll(httpResp.Body)
+		_ = httpResp.Body.Close()
+		cancel()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, transportError(op, httpResp.StatusCode, requestID, target, req.Model, "request canceled while reading response body", ctxErr)
+		}
+		if readErr != nil {
+			return nil, transportError(op, httpResp.StatusCode, requestID, target, req.Model, "failed to read response body", readErr)
+		}
+		trimmed := bytes.TrimSpace(rawBody)
+		if len(trimmed) > 0 {
+			var envelope wireErrorEnvelope
+			if json.Unmarshal(trimmed, &envelope) == nil && envelope.Error != nil {
+				upstreamCode := extractUpstreamCode(envelope.Error.Code, envelope.Error.Type)
+				var causeErr error
+				if msg := strings.TrimSpace(envelope.Error.Message); msg != "" {
+					causeErr = errors.New(msg)
+				}
+				return nil, responseError(
+					aierr.KindHTTP,
+					op,
+					httpResp.StatusCode,
+					requestID,
+					target,
+					req.Model,
+					upstreamCode,
+					"upstream returned error object in HTTP 200 JSON response",
+					causeErr,
+				)
+			}
+		}
+		return nil, responseError(
+			aierr.KindDecode,
 			op,
-			s.statusCode,
-			extractRequestID(s.headers),
-			s.target,
-			s.reqModel,
-			"stream closed before reading response",
+			httpResp.StatusCode,
+			requestID,
+			target,
+			req.Model,
+			"",
+			"expected text/event-stream response, got application/json",
 			nil,
 		)
-		return chat.Response{}, s.err
 	}
 
-	s.done = true
-	rawBody, err := io.ReadAll(s.body)
+	dec, err := sse.NewDecoder(httpResp.Body)
 	if err != nil {
-		s.err = transportError(
-			op,
-			s.statusCode,
-			extractRequestID(s.headers),
-			s.target,
-			s.reqModel,
-			"failed to read response body",
-			err,
-		)
-		return chat.Response{}, s.err
+		_ = httpResp.Body.Close()
+		cancel()
+		return nil, transportError(op, httpResp.StatusCode, requestID, target, req.Model, "failed to initialize sse decoder", err)
 	}
 
-	s.resp, s.err = parseHTTPResponse(s.statusCode, s.headers, rawBody, s.target, s.reqModel)
-	return s.resp, s.err
-}
-
-// Close 幂等关闭底层 HTTP 响应体，首次调用返回底层 Close 的错误，重复调用直接返回 nil。
-func (s *singleResponseStream) Close() error {
-	if s.closed || s.body == nil {
-		return nil
-	}
-	s.closed = true
-	body := s.body
-	s.body = nil
-	return body.Close()
+	return newChatStream(streamCtx, cancel, httpResp.StatusCode, httpResp.Header, httpResp.Body, dec, target, req.Model), nil
 }

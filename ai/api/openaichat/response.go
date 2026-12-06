@@ -308,11 +308,12 @@ func readOptionalCount(
 	return &n
 }
 
-// parseUsage 按 T02 统一口径独立解码 usage，区分整体缺失、单项缺失与明确为 0，不重算 TotalTokens。
-func parseUsage(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic) {
+// parseUsagePayload 按 T02 统一口径独立解码 usage，区分整体缺失、顶层非 JSON 对象、单项缺失与明确为 0，不重算 TotalTokens。
+// 返回的 isObject 标记顶层是否为合法 JSON 对象，供流式逐字段快照合并判断是否包含可合并的字段集。
+func parseUsagePayload(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return nil, nil
+		return nil, nil, false
 	}
 
 	u := &usage.Usage{
@@ -327,7 +328,7 @@ func parseUsage(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic) {
 			Field:  "usage",
 			Reason: "usage must be a JSON object",
 		})
-		return u, diags
+		return u, diags, false
 	}
 
 	u.InputTokens = readOptionalCount(fields, "prompt_tokens", "prompt_tokens", "usage.InputTokens", &diags)
@@ -382,6 +383,12 @@ func parseUsage(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic) {
 		}
 	}
 
+	return u, diags, true
+}
+
+// parseUsage 按 T02 统一口径独立解码非流式响应中的 usage。
+func parseUsage(raw json.RawMessage) (*usage.Usage, []chat.Diagnostic) {
+	u, diags, _ := parseUsagePayload(raw)
 	return u, diags
 }
 
