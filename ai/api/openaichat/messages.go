@@ -127,7 +127,7 @@ func convertAssistantMessage(msg chat.Message) (wireMessage, aierr.Kind, string)
 			}
 			tc := block.ToolCall
 			argsStr := tc.RawArguments
-			if tc.ArgumentsError == "" {
+			if tc.Complete {
 				argsStr = string(bytes.TrimSpace(tc.Arguments))
 			}
 			toolCalls = append(toolCalls, wireToolCall{

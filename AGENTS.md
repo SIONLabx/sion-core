@@ -2,7 +2,7 @@
 
 # 协作方式
 
-本仓库用于手写 Go 模型调用与 Agent Runtime SDK，面向 SION 与其他调用方。它用来学习并落地两份非 Go 源码的思想和实现：Pi 在 `../references/pi`，DeepSeek Harness 在 `../references/deepseek-harness`。确定接口或实现形状前先读这两处对应源码。目前已落地第一阶段单次对话闭环与第二阶段流式文本、工具声明及两轮工具历史链路（`T01—T14 + E01`），流式工具参数事件、多协议扩展、图片生成与 Agent Runtime 按任务卡继续逐项推进。
+本仓库用于手写 Go 模型调用与 Agent Runtime SDK，面向 SION 与其他调用方。它用来学习并落地两份非 Go 源码的思想和实现：Pi 在 `../references/pi`，DeepSeek Harness 在 `../references/deepseek-harness`。确定接口或实现形状前先读这两处对应源码。目前已完整落地第一阶段单次对话闭环与第二阶段流式文本及工具历史全链路（`T01—T15 + E01`），接下来按任务卡推进第三阶段 Agent Runtime、多协议扩展与图片生成。
 
 - 用户负责手写 Go 代码。默认协作内容是解释设计、阅读 Pi、维护知识库和审阅用户的实现。
 - 除非用户明确要求代写或修改具体实现，不主动生成 Go 源码、测试代码、代码骨架、go.mod 或 go.sum，也不运行会生成这些文件的初始化命令。

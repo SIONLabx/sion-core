@@ -30,3 +30,19 @@ type Diagnostic struct {
 	Field  string `json:"field"`  // 字段名
 	Reason string `json:"reason"` // 原因
 }
+
+// CanExecuteToolCalls 判断整条响应是否处于允许进入本地工具调度执行的完整终态。
+// 仅当 FinishReason == FinishReasonToolCalls 且 Assistant 消息中存在至少一个通过 IsExecutable 校验的工具调用时返回 true；
+// 若响应因输出长度截断（FinishReasonLength）、内容过滤或流中途失败结束，即使个别参数字符串看似合法 JSON 也一律返回 false。
+func (r *Response) CanExecuteToolCalls() bool {
+	if r == nil || r.FinishReason != FinishReasonToolCalls || r.Message == nil || r.Message.Role != RoleAssistant {
+		return false
+	}
+	for i := range r.Message.Content {
+		block := &r.Message.Content[i]
+		if block.Type == ContentToolCall && block.ToolCall.IsExecutable(r.FinishReason) {
+			return true
+		}
+	}
+	return false
+}

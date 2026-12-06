@@ -31,25 +31,33 @@ func isValidContentType(t ContentType) bool {
 
 // ToolCall 表示模型在 Assistant 消息中发起的一次工具调用。
 // Arguments 使用 json.RawMessage 原样保存完整 JSON 对象字节，避免经 float64 解码丢失大整数精度；
-// 当上游返回的参数语法损坏或不是 JSON 对象时，Arguments 保持 nil（绝不伪造成空对象 {}），
-// 原始文本保存在 RawArguments，并在 ArgumentsError 记录明确失败原因。
+// 当流中途失败、响应被输出长度/安全策略截断、或参数语法损坏/非 JSON 对象时，
+// Complete 为 false、Arguments 保持 nil（绝不伪造成空对象 {}），已收文本保存在 RawArguments，并在 ArgumentsError 记录明确原因。
 type ToolCall struct {
 	ID             string          `json:"id"`
 	Name           string          `json:"name"`
 	Arguments      json.RawMessage `json:"arguments,omitempty"`
 	RawArguments   string          `json:"raw_arguments,omitempty"`
 	ArgumentsError string          `json:"arguments_error,omitempty"`
+	Complete       bool            `json:"complete"`
 }
 
-// HasValidArguments 判断该工具调用是否持有完整、合法的 JSON 对象参数。
+// HasValidArguments 判断该工具调用是否已完成接收且持有完整、合法的 JSON 对象参数。
 func (tc *ToolCall) HasValidArguments() bool {
 	return tc != nil &&
+		tc.Complete &&
 		tc.ArgumentsError == "" &&
 		tc.RawArguments == "" &&
 		validateToolCallArgumentsJSON(tc.Arguments) == nil
 }
 
-// Validate 校验工具调用块的标识、工具名与参数状态自洽性。
+// IsExecutable 结合所属响应的 FinishReason 判断该工具调用是否允许进入本地工具函数执行：
+// 必须同时满足整条响应以 FinishReasonToolCalls 正常收尾，且本调用标识、工具名、Complete 标志与对象参数全部合法。
+func (tc *ToolCall) IsExecutable(finishReason FinishReason) bool {
+	return finishReason == FinishReasonToolCalls && tc != nil && tc.Complete && tc.Validate() == nil
+}
+
+// Validate 校验工具调用块的标识、工具名、完成标志与参数状态自洽性。
 func (tc *ToolCall) Validate() error {
 	if tc == nil {
 		return errors.New("tool_call is nil")
@@ -61,9 +69,12 @@ func (tc *ToolCall) Validate() error {
 		return err
 	}
 
-	if tc.ArgumentsError == "" {
+	if tc.Complete {
+		if tc.ArgumentsError != "" {
+			return errors.New("tool_call arguments_error must be empty when complete is true")
+		}
 		if tc.RawArguments != "" {
-			return errors.New("tool_call raw_arguments must be empty when arguments_error is not set")
+			return errors.New("tool_call raw_arguments must be empty when complete is true")
 		}
 		if err := validateToolCallArgumentsJSON(tc.Arguments); err != nil {
 			return err
@@ -72,10 +83,10 @@ func (tc *ToolCall) Validate() error {
 	}
 
 	if strings.TrimSpace(tc.ArgumentsError) == "" {
-		return errors.New("tool_call arguments_error must not be whitespace only")
+		return errors.New("tool_call arguments_error is required when complete is false")
 	}
 	if len(bytes.TrimSpace(tc.Arguments)) > 0 {
-		return errors.New("tool_call arguments must be nil when arguments_error is set")
+		return errors.New("tool_call arguments must be nil when complete is false")
 	}
 	return nil
 }
@@ -139,6 +150,7 @@ func NewToolCallBlock(id, name string, arguments json.RawMessage) (ContentBlock,
 			ID:        id,
 			Name:      name,
 			Arguments: clonedArgs,
+			Complete:  true,
 		},
 	}
 	if err := block.Validate(); err != nil {
