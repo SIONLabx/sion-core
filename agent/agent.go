@@ -4,8 +4,6 @@ package agent
 
 import (
 	"context"
-	"errors"
-	"fmt"
 
 	"github.com/SIONLabx/sion-core/ai/aierr"
 	"github.com/SIONLabx/sion-core/ai/chat"
@@ -75,8 +73,7 @@ func New(cfg Config) (*Agent, error) {
 	}, nil
 }
 
-// Run 执行一次独立的运行并管理上下文边界、消息快照与停止原因判定。
-// 当前阶段仅发起至多一次模型请求。已注册工具的声明会写入这次请求，但遇到工具调用时仍返回 StopReasonToolCallsPending，不自动执行工具。
+// Run 执行一次独立的顺序“模型 → 工具 → 模型”运行，管理上下文边界、消息快照、双预算上限与停止原因判定。
 func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	const op = "agent.Agent.Run"
 
@@ -148,135 +145,5 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	}
 	state := newRunState(input.Request, tools)
 
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return state.buildResult(classifyContextError(ctxErr)), ctxErr
-	}
-	if state.modelCallCount >= opts.maxModelCalls {
-		return state.buildResult(StopReasonMaxModelCalls), nil
-	}
-
-	callReq := state.nextRequest()
-	if err := callReq.Validate(); err != nil {
-		return RunResult{}, &aierr.Error{
-			Kind:       aierr.KindValidation,
-			Op:         op,
-			ProviderID: input.Request.Provider,
-			Model:      input.Request.Model,
-			Operation:  "chat",
-			Message:    "invalid derived chat request",
-			Err:        err,
-		}
-	}
-
-	state.modelCallCount++
-	resp, err := a.caller.Chat(ctx, callReq)
-	if err != nil {
-		if hasPartialResponseData(resp) {
-			clonedPartial := cloneResponse(resp)
-			state.partialResponse = &clonedPartial
-		}
-		stopReason, outErr := classifyCallError(ctx, err)
-		return state.buildResult(stopReason), outErr
-	}
-
-	clonedResp := cloneResponse(resp)
-	state.lastResponse = &clonedResp
-
-	return finalizeSingleTurnResponse(state, &clonedResp, input.Request)
-}
-
-func classifyContextError(ctxErr error) StopReason {
-	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		return StopReasonDeadlineExceeded
-	}
-	return StopReasonCanceled
-}
-
-func classifyCallError(ctx context.Context, err error) (StopReason, error) {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return StopReasonDeadlineExceeded, err
-	}
-	if errors.Is(err, context.Canceled) {
-		return StopReasonCanceled, err
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return classifyContextError(ctxErr), fmt.Errorf("%w: %w", err, ctxErr)
-	}
-	return StopReasonModelError, err
-}
-
-func finalizeSingleTurnResponse(state *runState, resp *chat.Response, origReq chat.Request) (RunResult, error) {
-	const op = "agent.Agent.Run"
-
-	if resp.FinishReason == chat.FinishReasonLength {
-		if resp.Message != nil && resp.Message.Role == chat.RoleAssistant {
-			state.messages = append(state.messages, cloneMessage(*resp.Message))
-		}
-		return state.buildResult(StopReasonOutputLimit), nil
-	}
-
-	if resp.FinishReason == chat.FinishReasonContentFilter {
-		return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
-			op, origReq, resp, "assistant output stopped by content_filter",
-		)
-	}
-
-	if resp.Message == nil || resp.Message.Role != chat.RoleAssistant || len(resp.Message.Content) == 0 {
-		return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
-			op, origReq, resp, "assistant response is missing valid assistant message content",
-		)
-	}
-
-	hasToolCalls := false
-	for i := range resp.Message.Content {
-		if resp.Message.Content[i].Type == chat.ContentToolCall {
-			hasToolCalls = true
-			break
-		}
-	}
-
-	switch resp.FinishReason {
-	case chat.FinishReasonToolCalls:
-		if !hasToolCalls {
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
-				op, origReq, resp, "finish_reason is tool_calls but assistant message contains no tool_call blocks",
-			)
-		}
-		state.messages = append(state.messages, cloneMessage(*resp.Message))
-		return state.buildResult(StopReasonToolCallsPending), nil
-
-	case chat.FinishReasonStop:
-		if hasToolCalls {
-			return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
-				op, origReq, resp, "finish_reason is stop but assistant message contains unexpected tool_call blocks",
-			)
-		}
-		state.messages = append(state.messages, cloneMessage(*resp.Message))
-		return state.buildResult(StopReasonCompleted), nil
-
-	default:
-		return state.buildResult(StopReasonInvalidModelOutput), invalidModelOutputError(
-			op, origReq, resp, fmt.Sprintf("unhandled model finish_reason %q", resp.FinishReason),
-		)
-	}
-}
-
-func invalidModelOutputError(op string, req chat.Request, resp *chat.Response, message string) error {
-	model := req.Model
-	if resp != nil && resp.Model != "" {
-		model = resp.Model
-	}
-	var reqID string
-	if resp != nil {
-		reqID = resp.RequestID
-	}
-	return &aierr.Error{
-		Kind:       aierr.KindDecode,
-		Op:         op,
-		ProviderID: req.Provider,
-		Model:      model,
-		Operation:  "chat",
-		RequestID:  reqID,
-		Message:    message,
-	}
+	return a.runLoop(ctx, state, opts, input.Request)
 }

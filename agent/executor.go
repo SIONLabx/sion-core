@@ -168,6 +168,21 @@ func (e *Executor) ValidateCall(call chat.ToolCall) error {
 	return nil
 }
 
+// CountExecutableCalls 统计一批工具调用中通过查找与 Schema 校验、将实际调用本地 Handler 的数量。
+// 未知工具、不完整参数和 Schema 校验失败不会触发 Handler，因此不计入返回值。
+func (e *Executor) CountExecutableCalls(calls []chat.ToolCall) int {
+	if e == nil || len(calls) == 0 {
+		return 0
+	}
+	count := 0
+	for i := range calls {
+		if e.ValidateCall(calls[i]) == nil {
+			count++
+		}
+	}
+	return count
+}
+
 // Execute 查找工具并在参数通过校验后调用 Handler 恰好一次。
 // 未知工具、不完整参数和 Schema 失败返回 Executed=false 的错误结果，且 err 为 nil。
 // context 取消、超时，以及 Handler 返回的取消或超时，直接作为 error 返回，不伪装成工具业务失败。
@@ -203,10 +218,15 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 	res, runErr := tool.handler(ctx, call.ID, bytes.Clone(call.Arguments))
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) || ctx.Err() != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ToolCallOutcome{}, ctxErr
+			executedOutcome := ToolCallOutcome{
+				ToolCallID: call.ID,
+				ToolName:   call.Name,
+				Executed:   true,
 			}
-			return ToolCallOutcome{}, runErr
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return executedOutcome, ctxErr
+			}
+			return executedOutcome, runErr
 		}
 		out := ErrorToolResult(runErr.Error())
 		out.Details = res.Details
@@ -218,7 +238,16 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 	res.Content = cloneContentBlocks(res.Content)
 	msg, err := res.ToChatMessage(call.ID)
 	if err != nil {
-		return ToolCallOutcome{}, err
+		return ToolCallOutcome{
+				ToolCallID: call.ID,
+				ToolName:   call.Name,
+				Executed:   true,
+			}, &aierr.Error{
+				Kind:    aierr.KindValidation,
+				Op:      op,
+				Message: fmt.Sprintf("tool %q returned invalid result content", call.Name),
+				Err:     err,
+			}
 	}
 	return ToolCallOutcome{
 		ToolCallID: call.ID,

@@ -16,17 +16,35 @@ type runState struct {
 	provider        string
 	messages        []chat.Message
 	tools           []chat.Tool
+	seenToolCallIDs map[string]struct{}
+	toolResults     []ToolCallRecord
 	lastResponse    *chat.Response
 	partialResponse *chat.Response
 	modelCallCount  int
+	toolCallCount   int
 }
 
 func newRunState(req chat.Request, tools []chat.Tool) *runState {
+	seenIDs := make(map[string]struct{})
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		if msg.Role != chat.RoleAssistant {
+			continue
+		}
+		for bi := range msg.Content {
+			block := &msg.Content[bi]
+			if block.Type == chat.ContentToolCall && block.ToolCall != nil && block.ToolCall.ID != "" {
+				seenIDs[block.ToolCall.ID] = struct{}{}
+			}
+		}
+	}
+
 	return &runState{
-		model:    req.Model,
-		provider: req.Provider,
-		messages: cloneMessages(req.Messages),
-		tools:    cloneTools(tools),
+		model:           req.Model,
+		provider:        req.Provider,
+		messages:        cloneMessages(req.Messages),
+		tools:           cloneTools(tools),
+		seenToolCallIDs: seenIDs,
 	}
 }
 
@@ -58,8 +76,27 @@ func (s *runState) buildResult(reason StopReason) RunResult {
 		LastResponse:    lastResp,
 		PartialResponse: partialResp,
 		Messages:        cloneMessages(s.messages),
+		ToolResults:     cloneToolCallRecords(s.toolResults),
 		ModelCallCount:  s.modelCallCount,
+		ToolCallCount:   s.toolCallCount,
 	}
+}
+
+func cloneToolCallRecord(rec ToolCallRecord) ToolCallRecord {
+	out := rec
+	out.Result.Content = cloneContentBlocks(rec.Result.Content)
+	return out
+}
+
+func cloneToolCallRecords(records []ToolCallRecord) []ToolCallRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]ToolCallRecord, len(records))
+	for i, rec := range records {
+		out[i] = cloneToolCallRecord(rec)
+	}
+	return out
 }
 
 func cloneInt64Ptr(p *int64) *int64 {
