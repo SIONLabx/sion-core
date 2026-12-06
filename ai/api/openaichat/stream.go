@@ -52,6 +52,40 @@ type wireChunkDelta struct {
 	Audio            json.RawMessage `json:"audio"`
 }
 
+// wireToolCallDelta 表示流式 delta.tool_calls 数组中的单个工具调用增量项。
+type wireToolCallDelta struct {
+	Index    *int                       `json:"index"`
+	ID       string                     `json:"id"`
+	Type     string                     `json:"type"`
+	Function *wireToolCallFunctionDelta `json:"function"`
+}
+
+// wireToolCallFunctionDelta 表示流式工具调用中的函数名与参数字符串分片。
+type wireToolCallFunctionDelta struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type streamBlockKind uint8
+
+const (
+	streamBlockText streamBlockKind = iota + 1
+	streamBlockToolCall
+)
+
+type streamToolCallAcc struct {
+	wireIndex int
+	id        string
+	name      string
+	argsBuf   strings.Builder
+}
+
+type streamBlockAcc struct {
+	kind    streamBlockKind
+	textBuf strings.Builder
+	toolPos int // 当 kind == streamBlockToolCall 时指向 s.toolCalls 的下标
+}
+
 // chatStreamState 保存单次 Chat Completions SSE 流消费过程中的累计快照状态。
 type chatStreamState struct {
 	ctx        context.Context
@@ -63,15 +97,16 @@ type chatStreamState struct {
 	target     provider.Target
 	reqModel   string
 
-	responseID      string
-	responseModel   string
-	textStarted     bool
-	textBuf         strings.Builder
-	hasFinishReason bool
-	finishReason    chat.FinishReason
-	rawFinishReason string
-	usage           *usage.Usage
-	diagnostics     []chat.Diagnostic
+	responseID       string
+	responseModel    string
+	blocks           []streamBlockAcc
+	toolCalls        []streamToolCallAcc
+	toolCallIndexMap map[int]int
+	hasFinishReason  bool
+	finishReason     chat.FinishReason
+	rawFinishReason  string
+	usage            *usage.Usage
+	diagnostics      []chat.Diagnostic
 }
 
 // newChatStream 基于已打开的 2xx SSE 响应体构造满足 T11 消费契约的 chat.Stream。
@@ -103,7 +138,7 @@ func newChatStream(
 }
 
 // mergeStreamUsage 将单帧携带的 usage 按非空字段合并进累计快照：
-// 同一指标后帧覆盖前帧而不累加，后帧省略（nil）的明细不抹掉已知值，统计瑕疵记入 Diagnostics 而不中断文本流。
+// 同一指标后帧覆盖前帧而不累加，后帧省略（nil）的明细不抹掉已知值，统计瑕疵记入 Diagnostics 而不中断流。
 func (s *chatStreamState) mergeStreamUsage(raw json.RawMessage) bool {
 	if isNullOrEmptyJSON(raw) {
 		return false
@@ -149,9 +184,9 @@ func (s *chatStreamState) mergeStreamUsage(raw json.RawMessage) bool {
 	return true
 }
 
-// validateCompletedContent 校验已收到 finish_reason 的流在正常收尾时是否满足内容完整性要求。
+// validateCompletedContent 校验已收到 finish_reason 的流在正常收尾时是否满足内容与工具标识完整性要求。
 func (s *chatStreamState) validateCompletedContent() error {
-	if s.textBuf.Len() == 0 && s.finishReason != chat.FinishReasonContentFilter {
+	if len(s.blocks) == 0 && s.finishReason != chat.FinishReasonContentFilter {
 		return responseError(
 			aierr.KindDecode,
 			streamOp,
@@ -164,10 +199,210 @@ func (s *chatStreamState) validateCompletedContent() error {
 			nil,
 		)
 	}
+
+	if s.finishReason == chat.FinishReasonToolCalls && len(s.toolCalls) == 0 {
+		return responseError(
+			aierr.KindDecode,
+			streamOp,
+			s.statusCode,
+			s.requestID,
+			s.target,
+			s.reqModel,
+			"",
+			"finish_reason is tool_calls but stream contained no tool calls",
+			nil,
+		)
+	}
+
+	seenIDs := make(map[string]struct{}, len(s.toolCalls))
+	for i := range s.toolCalls {
+		acc := &s.toolCalls[i]
+		if !isValidWireIdentifier(acc.id) {
+			return responseError(
+				aierr.KindDecode,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				fmt.Sprintf("tool_call at wire index %d has missing or invalid id %q", acc.wireIndex, acc.id),
+				nil,
+			)
+		}
+		if !isValidWireIdentifier(acc.name) {
+			return responseError(
+				aierr.KindDecode,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				fmt.Sprintf("tool_call %q at wire index %d has missing or invalid function name %q", acc.id, acc.wireIndex, acc.name),
+				nil,
+			)
+		}
+		if _, dup := seenIDs[acc.id]; dup {
+			return responseError(
+				aierr.KindDecode,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				fmt.Sprintf("duplicate tool_call id %q in assistant response", acc.id),
+				nil,
+			)
+		}
+		seenIDs[acc.id] = struct{}{}
+	}
+
 	return nil
 }
 
-// applyDelta 校验单个候选增量并把非空文本片段推入事件流与累计缓冲。
+// applyToolCallDeltas 解析并按首次出现顺序累积 delta.tool_calls 分片。
+func (s *chatStreamState) applyToolCallDeltas(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	if trimmed[0] != '[' {
+		return responseError(
+			aierr.KindDecode,
+			streamOp,
+			s.statusCode,
+			s.requestID,
+			s.target,
+			s.reqModel,
+			"",
+			"stream delta tool_calls must be a JSON array",
+			nil,
+		)
+	}
+
+	var deltas []wireToolCallDelta
+	if err := json.Unmarshal(trimmed, &deltas); err != nil {
+		return responseError(
+			aierr.KindDecode,
+			streamOp,
+			s.statusCode,
+			s.requestID,
+			s.target,
+			s.reqModel,
+			"",
+			"failed to decode stream delta tool_calls",
+			err,
+		)
+	}
+	if len(deltas) == 0 {
+		return nil
+	}
+	if s.hasFinishReason {
+		return responseError(
+			aierr.KindDecode,
+			streamOp,
+			s.statusCode,
+			s.requestID,
+			s.target,
+			s.reqModel,
+			"",
+			"received tool_calls delta after finish_reason",
+			nil,
+		)
+	}
+
+	for _, tcDelta := range deltas {
+		if tcDelta.Index == nil || *tcDelta.Index < 0 {
+			return responseError(
+				aierr.KindDecode,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				"tool_call delta index must be a non-negative integer",
+				nil,
+			)
+		}
+		if tcDelta.Type != "" && tcDelta.Type != "function" {
+			return responseError(
+				aierr.KindUnsupported,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				fmt.Sprintf("tool_call type %q is not supported", tcDelta.Type),
+				nil,
+			)
+		}
+
+		wireIdx := *tcDelta.Index
+		pos, exists := s.toolCallIndexMap[wireIdx]
+		if !exists {
+			if s.toolCallIndexMap == nil {
+				s.toolCallIndexMap = make(map[int]int)
+			}
+			pos = len(s.toolCalls)
+			s.toolCalls = append(s.toolCalls, streamToolCallAcc{wireIndex: wireIdx})
+			s.toolCallIndexMap[wireIdx] = pos
+			s.blocks = append(s.blocks, streamBlockAcc{
+				kind:    streamBlockToolCall,
+				toolPos: pos,
+			})
+		}
+
+		acc := &s.toolCalls[pos]
+		if tcDelta.ID != "" {
+			if acc.id == "" {
+				acc.id = tcDelta.ID
+			} else if acc.id != tcDelta.ID {
+				return responseError(
+					aierr.KindDecode,
+					streamOp,
+					s.statusCode,
+					s.requestID,
+					s.target,
+					s.reqModel,
+					"",
+					fmt.Sprintf("conflicting tool_call id %q after %q at index %d", tcDelta.ID, acc.id, wireIdx),
+					nil,
+				)
+			}
+		}
+
+		if tcDelta.Function != nil {
+			if tcDelta.Function.Name != "" {
+				if acc.name == "" {
+					acc.name = tcDelta.Function.Name
+				} else if acc.name != tcDelta.Function.Name {
+					return responseError(
+						aierr.KindDecode,
+						streamOp,
+						s.statusCode,
+						s.requestID,
+						s.target,
+						s.reqModel,
+						"",
+						fmt.Sprintf("conflicting tool_call function name %q after %q at index %d", tcDelta.Function.Name, acc.name, wireIdx),
+						nil,
+					)
+				}
+			}
+			if tcDelta.Function.Arguments != "" {
+				acc.argsBuf.WriteString(tcDelta.Function.Arguments)
+			}
+		}
+	}
+
+	return nil
+}
+
+// applyDelta 校验单个候选增量并把非空文本片段与工具调用片段推入累计缓冲。
 func (s *chatStreamState) applyDelta(delta *wireChunkDelta, emit func(chat.Event)) error {
 	if delta == nil {
 		return nil
@@ -186,7 +421,7 @@ func (s *chatStreamState) applyDelta(delta *wireChunkDelta, emit func(chat.Event
 		)
 	}
 
-	if hasToolCalls(delta.ToolCalls) || !isNullOrEmptyJSON(delta.FunctionCall) {
+	if !isNullOrEmptyJSON(delta.FunctionCall) {
 		return responseError(
 			aierr.KindUnsupported,
 			streamOp,
@@ -195,7 +430,7 @@ func (s *chatStreamState) applyDelta(delta *wireChunkDelta, emit func(chat.Event
 			s.target,
 			s.reqModel,
 			"",
-			"tool calls in stream are not supported yet",
+			"legacy function_call in stream is not supported",
 			nil,
 		)
 	}
@@ -208,7 +443,7 @@ func (s *chatStreamState) applyDelta(delta *wireChunkDelta, emit func(chat.Event
 			s.target,
 			s.reqModel,
 			"",
-			"reasoning content in stream are not supported yet",
+			"reasoning content in stream is not supported yet",
 			nil,
 		)
 	}
@@ -239,70 +474,71 @@ func (s *chatStreamState) applyDelta(delta *wireChunkDelta, emit func(chat.Event
 		)
 	}
 
-	if isNullOrEmptyJSON(delta.Content) {
-		return nil
-	}
-	trimmed := bytes.TrimSpace(delta.Content)
-	if trimmed[0] != '"' {
-		return responseError(
-			aierr.KindUnsupported,
-			streamOp,
-			s.statusCode,
-			s.requestID,
-			s.target,
-			s.reqModel,
-			"",
-			"non-string assistant delta content is not supported yet",
-			nil,
-		)
+	if !isNullOrEmptyJSON(delta.Content) {
+		trimmed := bytes.TrimSpace(delta.Content)
+		if trimmed[0] != '"' {
+			return responseError(
+				aierr.KindUnsupported,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				"non-string assistant delta content is not supported yet",
+				nil,
+			)
+		}
+
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return responseError(
+				aierr.KindDecode,
+				streamOp,
+				s.statusCode,
+				s.requestID,
+				s.target,
+				s.reqModel,
+				"",
+				"failed to decode assistant delta content",
+				err,
+			)
+		}
+		if text != "" {
+			if s.hasFinishReason {
+				return responseError(
+					aierr.KindDecode,
+					streamOp,
+					s.statusCode,
+					s.requestID,
+					s.target,
+					s.reqModel,
+					"",
+					"received content delta after finish_reason",
+					nil,
+				)
+			}
+
+			if len(s.blocks) == 0 || s.blocks[len(s.blocks)-1].kind != streamBlockText {
+				contentIdx := len(s.blocks)
+				s.blocks = append(s.blocks, streamBlockAcc{kind: streamBlockText})
+				emit(chat.Event{
+					Kind:         chat.EventContentStart,
+					ContentIndex: contentIdx,
+					ContentType:  chat.ContentText,
+				})
+			}
+			textIdx := len(s.blocks) - 1
+			s.blocks[textIdx].textBuf.WriteString(text)
+			emit(chat.Event{
+				Kind:         chat.EventTextDelta,
+				ContentIndex: textIdx,
+				TextDelta:    text,
+			})
+		}
 	}
 
-	var text string
-	if err := json.Unmarshal(trimmed, &text); err != nil {
-		return responseError(
-			aierr.KindDecode,
-			streamOp,
-			s.statusCode,
-			s.requestID,
-			s.target,
-			s.reqModel,
-			"",
-			"failed to decode assistant delta content",
-			err,
-		)
-	}
-	if text == "" {
-		return nil
-	}
-	if s.hasFinishReason {
-		return responseError(
-			aierr.KindDecode,
-			streamOp,
-			s.statusCode,
-			s.requestID,
-			s.target,
-			s.reqModel,
-			"",
-			"received content delta after finish_reason",
-			nil,
-		)
-	}
-
-	if !s.textStarted {
-		s.textStarted = true
-		emit(chat.Event{
-			Kind:         chat.EventContentStart,
-			ContentIndex: 0,
-			ContentType:  chat.ContentText,
-		})
-	}
-	s.textBuf.WriteString(text)
-	emit(chat.Event{
-		Kind:         chat.EventTextDelta,
-		ContentIndex: 0,
-		TextDelta:    text,
-	})
-	return nil
+	return s.applyToolCallDeltas(delta.ToolCalls)
 }
 
 // streamErrorFromBody 将流内收到的错误对象还原为带 UpstreamCode 的 KindHTTP 错误。
@@ -587,9 +823,66 @@ func (s *chatStreamState) step(emit func(chat.Event)) (bool, error) {
 // build 在流正常结束或因错误/取消/提前关闭中断时汇总完整或部分 chat.Response。
 func (s *chatStreamState) build(cause error) (chat.Response, error) {
 	var msg *chat.Message
-	if s.textBuf.Len() > 0 {
-		if block, err := chat.NewContentBlock(chat.ContentText, s.textBuf.String()); err == nil {
-			if m, err := chat.NewMessage(chat.RoleAssistant, block); err == nil {
+	diags := slices.Clone(s.diagnostics)
+
+	if cause == nil {
+		contentBlocks := make([]chat.ContentBlock, 0, len(s.blocks))
+		for contentIdx := range s.blocks {
+			blk := &s.blocks[contentIdx]
+			switch blk.kind {
+			case streamBlockText:
+				if textBlock, err := chat.NewContentBlock(chat.ContentText, blk.textBuf.String()); err == nil {
+					contentBlocks = append(contentBlocks, textBlock)
+				}
+			case streamBlockToolCall:
+				acc := &s.toolCalls[blk.toolPos]
+				rawArgs := acc.argsBuf.String()
+				validArgs, argErr := parseStreamToolArguments(rawArgs)
+				if argErr == nil {
+					contentBlocks = append(contentBlocks, chat.ContentBlock{
+						Type: chat.ContentToolCall,
+						ToolCall: &chat.ToolCall{
+							ID:        acc.id,
+							Name:      acc.name,
+							Arguments: validArgs,
+						},
+					})
+				} else {
+					contentBlocks = append(contentBlocks, chat.ContentBlock{
+						Type: chat.ContentToolCall,
+						ToolCall: &chat.ToolCall{
+							ID:             acc.id,
+							Name:           acc.name,
+							Arguments:      nil,
+							RawArguments:   rawArgs,
+							ArgumentsError: argErr.Error(),
+						},
+					})
+					diags = append(diags, chat.Diagnostic{
+						Code:   "tool_call.invalid_arguments",
+						Field:  fmt.Sprintf("message.content[%d].tool_call.arguments", contentIdx),
+						Reason: argErr.Error(),
+					})
+				}
+			}
+		}
+		if len(contentBlocks) > 0 {
+			if m, err := chat.NewMessage(chat.RoleAssistant, contentBlocks...); err == nil {
+				msg = &m
+			}
+		}
+	} else {
+		var partialTexts []chat.ContentBlock
+		for i := range s.blocks {
+			blk := &s.blocks[i]
+			if blk.kind == streamBlockText && blk.textBuf.Len() > 0 {
+				if textBlock, err := chat.NewContentBlock(chat.ContentText, blk.textBuf.String()); err == nil {
+					partialTexts = append(partialTexts, textBlock)
+				}
+			}
+		}
+		if len(partialTexts) > 0 {
+			if m, err := chat.NewMessage(chat.RoleAssistant, partialTexts...); err == nil {
 				msg = &m
 			}
 		}
@@ -603,7 +896,7 @@ func (s *chatStreamState) build(cause error) (chat.Response, error) {
 		FinishReason:    s.finishReason,
 		RawFinishReason: s.rawFinishReason,
 		Usage:           s.usage,
-		Diagnostics:     slices.Clone(s.diagnostics),
+		Diagnostics:     diags,
 	}
 	if cause == nil {
 		return resp, nil

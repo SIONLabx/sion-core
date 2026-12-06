@@ -90,7 +90,7 @@ func cloneResponse(r Response) Response {
 	out := r
 	if r.Message != nil {
 		msgCopy := *r.Message
-		msgCopy.Content = slices.Clone(r.Message.Content)
+		msgCopy.Content = cloneContentBlocks(r.Message.Content)
 		out.Message = &msgCopy
 	}
 	out.Usage = cloneUsage(r.Usage)

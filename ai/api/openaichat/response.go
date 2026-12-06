@@ -1,4 +1,4 @@
-// OpenAI Chat Completions 的共享响应辅助：usage、结束原因、请求标识与原生错误转换。
+// OpenAI Chat Completions 的共享响应辅助：usage、结束原因、参数对象解析、请求标识与原生错误转换。
 
 package openaichat
 
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/SIONLabx/sion-core/ai/aierr"
 	"github.com/SIONLabx/sion-core/ai/chat"
@@ -134,7 +135,7 @@ func parseHTTPError(statusCode int, requestID string, body []byte, target provid
 }
 
 // mapFinishReason 校验原生 finish_reason 并同时产出规范化枚举与原始字符串。
-// 缺失值报 KindDecode，本阶段未实现的工具结束原因报 KindUnsupported，未知值归为 FinishReasonUnknown。
+// 缺失值报 KindDecode，旧版废弃的 function_call 报 KindUnsupported，未知值归为 FinishReasonUnknown。
 func mapFinishReason(raw *string) (chat.FinishReason, string, aierr.Kind, string) {
 	if raw == nil {
 		return "", "", aierr.KindDecode, "response choice is missing finish_reason"
@@ -151,27 +152,48 @@ func mapFinishReason(raw *string) (chat.FinishReason, string, aierr.Kind, string
 		return chat.FinishReasonLength, *raw, "", ""
 	case "content_filter":
 		return chat.FinishReasonContentFilter, *raw, "", ""
-	case "tool_calls", "function_call":
-		return "", *raw, aierr.KindUnsupported, fmt.Sprintf("finish_reason %q is not supported yet", *raw)
+	case "tool_calls":
+		return chat.FinishReasonToolCalls, *raw, "", ""
+	case "function_call":
+		return "", *raw, aierr.KindUnsupported, fmt.Sprintf("finish_reason %q is not supported", *raw)
 	default:
 		return chat.FinishReasonUnknown, *raw, "", ""
 	}
 }
 
+func isValidWireIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) == -1
+}
+
+// parseStreamToolArguments 校验上游拼接出的完整工具参数文本是否为合法 JSON 对象 {...}。
+// 合法时返回独立克隆的原始字节（零精度损失）；非法或非对象时返回 nil 与明确错误（绝不伪造 {}）。
+func parseStreamToolArguments(raw string) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) == 0 {
+		return nil, errors.New("tool call arguments are empty")
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("tool call arguments must be a JSON object")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, fmt.Errorf("invalid tool call arguments JSON object: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("tool call arguments must not contain trailing JSON data")
+	}
+	return bytes.Clone(trimmed), nil
+}
+
 func isNullOrEmptyJSON(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) == 0 || string(trimmed) == "null"
-}
-
-func hasToolCalls(raw json.RawMessage) bool {
-	if isNullOrEmptyJSON(raw) {
-		return false
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err == nil {
-		return len(items) > 0
-	}
-	return true
 }
 
 func hasReasoningContent(raw json.RawMessage) bool {
