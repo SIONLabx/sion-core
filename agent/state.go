@@ -15,25 +15,31 @@ type runState struct {
 	model           string
 	provider        string
 	messages        []chat.Message
+	tools           []chat.Tool
 	lastResponse    *chat.Response
 	partialResponse *chat.Response
 	modelCallCount  int
 }
 
-func newRunState(req chat.Request) *runState {
+func newRunState(req chat.Request, tools []chat.Tool) *runState {
 	return &runState{
 		model:    req.Model,
 		provider: req.Provider,
 		messages: cloneMessages(req.Messages),
+		tools:    cloneTools(tools),
 	}
 }
 
 func (s *runState) nextRequest() chat.Request {
-	return chat.Request{
+	req := chat.Request{
 		Model:    s.model,
 		Provider: s.provider,
 		Messages: cloneMessages(s.messages),
 	}
+	if len(s.tools) > 0 {
+		req.Tools = cloneTools(s.tools)
+	}
+	return req
 }
 
 func (s *runState) buildResult(reason StopReason) RunResult {
@@ -104,6 +110,17 @@ func cloneContentBlocks(blocks []chat.ContentBlock) []chat.ContentBlock {
 func cloneMessage(m chat.Message) chat.Message {
 	out := m
 	out.Content = cloneContentBlocks(m.Content)
+	return out
+}
+
+func cloneTools(tools []chat.Tool) []chat.Tool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]chat.Tool, len(tools))
+	for i, tool := range tools {
+		out[i] = cloneDeclaration(tool)
+	}
 	return out
 }
 

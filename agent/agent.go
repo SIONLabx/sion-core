@@ -16,6 +16,10 @@ type Config struct {
 	// Caller 是执行单次模型调用的依赖接口（例如 *ai.Client），必填。
 	Caller ModelCaller
 
+	// Tools 是本次 Agent 可执行工具的唯一来源。
+	// Run 发给模型的工具声明从这里派生，并用同一份 Schema 校验参数。
+	Tools []Tool
+
 	// DefaultOptions 是每次 Run 未显式覆盖时沿用的默认运行预算。
 	DefaultOptions RunOptions
 }
@@ -30,9 +34,10 @@ type RunInput struct {
 	Options RunOptions
 }
 
-// Agent 是协议无关的模型运行协调器，只持有冻结后的调用器与默认配置，不保存任何单次运行历史，可并发复用。
+// Agent 是协议无关的模型运行协调器，只持有冻结后的调用器、工具执行器与默认配置，不保存任何单次运行历史，可并发复用。
 type Agent struct {
 	caller         ModelCaller
+	executor       *Executor
 	defaultOptions RunOptions
 }
 
@@ -58,14 +63,20 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 
+	executor, err := NewExecutor(cfg.Tools)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Agent{
 		caller:         cfg.Caller,
+		executor:       executor,
 		defaultOptions: cloneRunOptions(cfg.DefaultOptions),
 	}, nil
 }
 
 // Run 执行一次独立的运行并管理上下文边界、消息快照与停止原因判定。
-// 当前阶段（T16）仅发起至多一次模型请求，遇到工具调用时返回 StopReasonToolCallsPending，不自动执行工具。
+// 当前阶段仅发起至多一次模型请求。已注册工具的声明会写入这次请求，但遇到工具调用时仍返回 StopReasonToolCallsPending，不自动执行工具。
 func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	const op = "agent.Agent.Run"
 
@@ -131,7 +142,11 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	}
 
 	opts := resolveRunOptions(a.defaultOptions, input.Options)
-	state := newRunState(input.Request)
+	var tools []chat.Tool
+	if a.executor != nil {
+		tools = a.executor.Declarations()
+	}
+	state := newRunState(input.Request, tools)
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return state.buildResult(classifyContextError(ctxErr)), ctxErr
@@ -140,8 +155,21 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 		return state.buildResult(StopReasonMaxModelCalls), nil
 	}
 
+	callReq := state.nextRequest()
+	if err := callReq.Validate(); err != nil {
+		return RunResult{}, &aierr.Error{
+			Kind:       aierr.KindValidation,
+			Op:         op,
+			ProviderID: input.Request.Provider,
+			Model:      input.Request.Model,
+			Operation:  "chat",
+			Message:    "invalid derived chat request",
+			Err:        err,
+		}
+	}
+
 	state.modelCallCount++
-	resp, err := a.caller.Chat(ctx, state.nextRequest())
+	resp, err := a.caller.Chat(ctx, callReq)
 	if err != nil {
 		if hasPartialResponseData(resp) {
 			clonedPartial := cloneResponse(resp)
