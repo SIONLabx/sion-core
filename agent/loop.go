@@ -62,12 +62,21 @@ func (a *Agent) runLoop(
 			stopReason, outErr := classifyCallError(ctx, err)
 			return state.buildResult(stopReason), outErr
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if hasPartialResponseData(resp) {
+				clonedPartial := cloneResponse(resp)
+				state.partialResponse = &clonedPartial
+			}
+			return state.buildResult(classifyContextError(ctxErr)), ctxErr
+		}
 
 		clonedResp := cloneResponse(resp)
 		state.lastResponse = &clonedResp
 
 		if clonedResp.FinishReason == chat.FinishReasonLength {
-			if clonedResp.Message != nil && clonedResp.Message.Role == chat.RoleAssistant {
+			if clonedResp.Message != nil &&
+				clonedResp.Message.Role == chat.RoleAssistant &&
+				clonedResp.Message.Validate() == nil {
 				state.messages = append(state.messages, cloneMessage(*clonedResp.Message))
 			}
 			return state.buildResult(StopReasonOutputLimit), nil

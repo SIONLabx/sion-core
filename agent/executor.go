@@ -223,8 +223,11 @@ func (e *Executor) Execute(ctx context.Context, call chat.ToolCall) (ToolCallOut
 				ToolName:   call.Name,
 				Executed:   true,
 			}
+			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+				return executedOutcome, runErr
+			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return executedOutcome, ctxErr
+				return executedOutcome, fmt.Errorf("%w: %w", runErr, ctxErr)
 			}
 			return executedOutcome, runErr
 		}

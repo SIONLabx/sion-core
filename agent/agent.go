@@ -139,11 +139,18 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	}
 
 	opts := resolveRunOptions(a.defaultOptions, input.Options)
+	runCtx := ctx
+	if opts.timeout != nil {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, *opts.timeout)
+		defer cancel()
+	}
+
 	var tools []chat.Tool
 	if a.executor != nil {
 		tools = a.executor.Declarations()
 	}
 	state := newRunState(input.Request, tools)
 
-	return a.runLoop(ctx, state, opts, input.Request)
+	return a.runLoop(runCtx, state, opts, input.Request)
 }

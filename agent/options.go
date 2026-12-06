@@ -2,7 +2,11 @@
 
 package agent
 
-import "github.com/SIONLabx/sion-core/ai/aierr"
+import (
+	"time"
+
+	"github.com/SIONLabx/sion-core/ai/aierr"
+)
 
 // DefaultMaxModelCalls 是单次 Agent.Run 未显式配置时的默认最大模型调用次数。
 const DefaultMaxModelCalls = 8
@@ -10,7 +14,7 @@ const DefaultMaxModelCalls = 8
 // DefaultMaxToolCalls 是单次 Agent.Run 未显式配置时的默认最大工具 Handler 执行次数。
 const DefaultMaxToolCalls = 32
 
-// RunOptions 控制单次 Agent.Run 的调用预算与运行策略。
+// RunOptions 控制单次 Agent.Run 的调用预算、整体超时与运行策略。
 type RunOptions struct {
 	// MaxModelCalls 限制单次 Run 最多实际发起的模型请求次数。
 	// nil 表示未显式配置（沿用 Agent 默认值或 DefaultMaxModelCalls = 8）；
@@ -21,11 +25,17 @@ type RunOptions struct {
 	// nil 表示未显式配置（沿用 Agent 默认值或 DefaultMaxToolCalls = 32）；
 	// 非 nil 时必须严格大于 0，显式传入 0 或负数在运行开始前即报错。
 	MaxToolCalls *int
+
+	// Timeout 可选限制整次 Agent.Run 的总耗时上限。
+	// nil 表示不额外附加超时（仅受传入 ctx 控制）；
+	// 非 nil 时必须严格大于 0，并与外部 ctx 的截止时间自动取更早者。
+	Timeout *time.Duration
 }
 
 type resolvedRunOptions struct {
 	maxModelCalls int
 	maxToolCalls  int
+	timeout       *time.Duration
 }
 
 // IntPtr 返回 v 的独立指针副本，方便调用方显式指定整型预算配置。
@@ -33,7 +43,20 @@ func IntPtr(v int) *int {
 	return &v
 }
 
+// DurationPtr 返回 d 的独立指针副本，方便调用方显式指定超时配置。
+func DurationPtr(d time.Duration) *time.Duration {
+	return &d
+}
+
 func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneDurationPtr(p *time.Duration) *time.Duration {
 	if p == nil {
 		return nil
 	}
@@ -45,6 +68,7 @@ func cloneRunOptions(opts RunOptions) RunOptions {
 	return RunOptions{
 		MaxModelCalls: cloneIntPtr(opts.MaxModelCalls),
 		MaxToolCalls:  cloneIntPtr(opts.MaxToolCalls),
+		Timeout:       cloneDurationPtr(opts.Timeout),
 	}
 }
 
@@ -60,6 +84,13 @@ func validateRunOptions(opts RunOptions, fieldPrefix string) []aierr.FieldIssue 
 	if opts.MaxToolCalls != nil && *opts.MaxToolCalls <= 0 {
 		issues = append(issues, aierr.FieldIssue{
 			Field:  fieldPrefix + ".max_tool_calls",
+			Code:   aierr.CodeInvalidValue,
+			Reason: "must be greater than 0 when explicitly set",
+		})
+	}
+	if opts.Timeout != nil && *opts.Timeout <= 0 {
+		issues = append(issues, aierr.FieldIssue{
+			Field:  fieldPrefix + ".timeout",
 			Code:   aierr.CodeInvalidValue,
 			Reason: "must be greater than 0 when explicitly set",
 		})
@@ -84,8 +115,14 @@ func resolveRunOptions(defaults, override RunOptions) resolvedRunOptions {
 		maxToolCalls = *override.MaxToolCalls
 	}
 
+	timeout := cloneDurationPtr(defaults.Timeout)
+	if override.Timeout != nil {
+		timeout = cloneDurationPtr(override.Timeout)
+	}
+
 	return resolvedRunOptions{
 		maxModelCalls: maxModelCalls,
 		maxToolCalls:  maxToolCalls,
+		timeout:       timeout,
 	}
 }
