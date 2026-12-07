@@ -151,6 +151,20 @@ func (a *Agent) Run(ctx context.Context, input RunInput) (RunResult, error) {
 	}
 
 	opts := resolveRunOptions(a.defaultOptions, input.Options)
+	if opts.streamModel {
+		streamCaller, ok := a.caller.(StreamModelCaller)
+		if !ok || isNilModelCaller(streamCaller) {
+			return RunResult{}, &aierr.Error{
+				Kind:       aierr.KindUnsupported,
+				Op:         op,
+				ProviderID: input.Request.Provider,
+				Model:      input.Request.Model,
+				Operation:  "chat",
+				Message:    "stream_model is enabled but model caller does not implement StreamModelCaller",
+			}
+		}
+	}
+
 	runCtx := ctx
 	if opts.timeout != nil {
 		var cancel context.CancelFunc

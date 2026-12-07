@@ -61,6 +61,34 @@ func (a *Agent) runLoop(
 		}
 
 		callReq := state.nextRequest()
+		prepared := false
+		if opts.prepareContext != nil {
+			view := state.buildContextView(state.modelCallCount + 1)
+			preparedMsgs, prepErr := opts.prepareContext(ctx, view)
+			if prepErr != nil {
+				if errors.Is(prepErr, context.Canceled) || errors.Is(prepErr, context.DeadlineExceeded) {
+					return finishRun(classifyContextError(prepErr), prepErr)
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return finishRun(classifyContextError(ctxErr), fmt.Errorf("%w: %w", prepErr, ctxErr))
+				}
+				outErr := &aierr.Error{
+					Kind:       aierr.KindValidation,
+					Op:         op,
+					ProviderID: origReq.Provider,
+					Model:      origReq.Model,
+					Operation:  "chat",
+					Message:    "context preparation failed",
+					Err:        prepErr,
+				}
+				return finishRun(StopReasonContextPreparationError, outErr)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return finishRun(classifyContextError(ctxErr), ctxErr)
+			}
+			callReq.Messages = cloneMessages(preparedMsgs)
+			prepared = true
+		}
 		if err := callReq.Validate(); err != nil {
 			outErr := &aierr.Error{
 				Kind:       aierr.KindValidation,
@@ -70,6 +98,10 @@ func (a *Agent) runLoop(
 				Operation:  "chat",
 				Message:    "invalid derived chat request",
 				Err:        err,
+			}
+			if prepared {
+				outErr.Message = "context preparation produced invalid chat request"
+				return finishRun(StopReasonContextPreparationError, outErr)
 			}
 			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
@@ -112,7 +144,25 @@ func (a *Agent) runLoop(
 			})
 		}
 
-		resp, err := a.caller.Chat(ctx, callReq)
+		var resp chat.Response
+		var err error
+		if opts.streamModel {
+			streamCaller, ok := a.caller.(StreamModelCaller)
+			if !ok || isNilModelCaller(streamCaller) {
+				err = &aierr.Error{
+					Kind:       aierr.KindUnsupported,
+					Op:         op,
+					ProviderID: callReq.Provider,
+					Model:      callReq.Model,
+					Operation:  "chat",
+					Message:    "stream_model is enabled but model caller does not implement StreamModelCaller",
+				}
+			} else {
+				resp, err = consumeModelStream(ctx, streamCaller, state, opts, modelCallIdx, callReq)
+			}
+		} else {
+			resp, err = a.caller.Chat(ctx, callReq)
+		}
 		if err != nil {
 			cleanedPartial := state.finalizeModelCall(modelCallIdx, &resp, false, err)
 			if hasPartialResponseData(cleanedPartial) {
@@ -297,6 +347,59 @@ func (a *Agent) runLoop(
 			return finishRun(StopReasonInvalidModelOutput, outErr)
 		}
 	}
+}
+
+// consumeModelStream 打开并消费单次模型流：转发 EventModel、单槽更新 Usage，并在全路径关闭 Stream。
+// 流消费期间绝不执行工具；完整/部分结果交回 runLoop 原有终态分支处理。
+func consumeModelStream(
+	ctx context.Context,
+	streamCaller StreamModelCaller,
+	state *runState,
+	opts resolvedRunOptions,
+	modelCallIdx int,
+	callReq chat.Request,
+) (chat.Response, error) {
+	const op = "agent.Agent.Run"
+
+	stream, err := streamCaller.StreamChat(ctx, callReq)
+	if stream != nil {
+		defer stream.Close()
+	}
+	if err != nil {
+		return chat.Response{}, err
+	}
+	if stream == nil {
+		return chat.Response{}, &aierr.Error{
+			Kind:       aierr.KindTransport,
+			Op:         op,
+			ProviderID: callReq.Provider,
+			Model:      callReq.Model,
+			Operation:  "chat",
+			Message:    "stream_model caller returned a nil chat.Stream without error",
+		}
+	}
+
+	for stream.Next() {
+		chatEv := stream.Event()
+		if chatEv.Kind == chat.EventUsage && chatEv.Usage != nil {
+			state.updateModelCallUsage(modelCallIdx, chatEv.Usage, nil)
+		}
+		evCopy := chatEv
+		state.emit(ctx, opts.observer, Event{
+			Kind:       EventModel,
+			TurnIndex:  modelCallIdx,
+			Provider:   callReq.Provider,
+			Model:      callReq.Model,
+			ModelEvent: &evCopy,
+		})
+	}
+
+	resp, resErr := stream.Result()
+	closeErr := stream.Close()
+	if resErr == nil && closeErr != nil {
+		return resp, closeErr
+	}
+	return resp, resErr
 }
 
 func extractToolCalls(blocks []chat.ContentBlock) []chat.ToolCall {

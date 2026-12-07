@@ -82,6 +82,25 @@ func (s *runState) nextRequest() chat.Request {
 	return req
 }
 
+// buildContextView 生成即将发起的下一次模型请求所用的只读深拷贝快照，供 PrepareContext 使用。
+func (s *runState) buildContextView(nextTurnIdx int) ContextView {
+	callUsages := cloneCallUsageRecords(s.callUsages)
+	summary := summarizeCallUsages(callUsages)
+	known := usage.Usage{}
+	if cloned := cloneUsage(&summary.KnownUsage); cloned != nil {
+		known = *cloned
+	}
+	return ContextView{
+		RunID:      s.runID,
+		TurnIndex:  nextTurnIdx,
+		Provider:   s.provider,
+		Model:      s.model,
+		Messages:   cloneMessages(s.messages),
+		Tools:      cloneTools(s.tools),
+		KnownUsage: known,
+	}
+}
+
 // beginModelCall 在每次实际发起模型请求时建立对应的单槽位用量记录。
 func (s *runState) beginModelCall(modelCallIdx int, reqModel string) {
 	s.callUsages = append(s.callUsages, CallUsageRecord{

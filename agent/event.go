@@ -21,6 +21,7 @@ type EventKind string
 const (
 	EventRunStarted  EventKind = "run_started"  // 本次 Run 已通过静态输入校验并正式开始
 	EventTurnStarted EventKind = "turn_started" // 即将发起第 TurnIndex 次模型请求
+	EventModel       EventKind = "model_event"  // 模型流增量事件，包装统一 chat.Event（仅 StreamModel 开启时出现）
 	EventToolStarted EventKind = "tool_started" // 工具已通过查找与 Schema 校验，即将实际调用本地 Handler
 	EventToolEnded   EventKind = "tool_ended"   // 单个工具调用处理结束（含未执行的校验失败、正常/失败结果或取消中止）
 	EventTurnEnded   EventKind = "turn_ended"   // 第 TurnIndex 回合（含模型响应及其后工具批次处理）结束
@@ -51,6 +52,9 @@ type Event struct {
 	ToolResult    *ToolResult     `json:"tool_result,omitempty"`
 	ToolExecuted  *bool           `json:"tool_executed,omitempty"`
 	ToolIsError   *bool           `json:"tool_is_error,omitempty"`
+
+	// 模型流增量负载：model_event 包装底层统一 chat.Event 快照（含 Usage 深拷贝）。
+	ModelEvent *chat.Event `json:"model_event,omitempty"`
 
 	// 回合结束负载：turn_ended 携带本轮完整 Response 或中断 PartialResponse、当次 CallUsage 与已完成工具数。
 	Response        *chat.Response   `json:"response,omitempty"`
@@ -128,12 +132,22 @@ func cloneUsageSummaryPtr(s *UsageSummary) *UsageSummary {
 	return &out
 }
 
+func cloneChatEventPtr(ev *chat.Event) *chat.Event {
+	if ev == nil {
+		return nil
+	}
+	out := *ev
+	out.Usage = cloneUsage(ev.Usage)
+	return &out
+}
+
 func cloneEvent(ev Event) Event {
 	out := ev
 	out.ToolArguments = bytes.Clone(ev.ToolArguments)
 	out.ToolResult = cloneToolResultPtr(ev.ToolResult)
 	out.ToolExecuted = cloneBoolPtr(ev.ToolExecuted)
 	out.ToolIsError = cloneBoolPtr(ev.ToolIsError)
+	out.ModelEvent = cloneChatEventPtr(ev.ModelEvent)
 	out.Response = cloneResponsePtr(ev.Response)
 	out.PartialResponse = cloneResponsePtr(ev.PartialResponse)
 	out.CallUsage = cloneCallUsagePtr(ev.CallUsage)

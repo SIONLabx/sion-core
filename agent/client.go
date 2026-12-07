@@ -15,6 +15,13 @@ type ModelCaller interface {
 	Chat(ctx context.Context, req chat.Request) (chat.Response, error)
 }
 
+// StreamModelCaller 是可选的模型流式对话扩展接口。
+// *ai.Client 同时满足 ModelCaller 与 StreamModelCaller；仅测试非流式逻辑的模拟调用器只需实现 ModelCaller。
+type StreamModelCaller interface {
+	ModelCaller
+	StreamChat(ctx context.Context, req chat.Request) (chat.Stream, error)
+}
+
 // ModelCallerFunc 将普通函数适配为 ModelCaller，便于在测试中编写脚本化模拟模型。
 type ModelCallerFunc func(ctx context.Context, req chat.Request) (chat.Response, error)
 

@@ -11,15 +11,16 @@ import (
 type StopReason string
 
 const (
-	StopReasonCompleted          StopReason = "completed"            // 模型正常返回最终文本回答，无待执行工具
-	StopReasonToolCallsPending   StopReason = "tool_calls_pending"   // 模型提出了工具调用，尚未执行
-	StopReasonOutputLimit        StopReason = "output_limit"         // 模型输出因长度上限（FinishReasonLength）被截断
-	StopReasonInvalidModelOutput StopReason = "invalid_model_output" // 模型返回内容过滤、缺失消息、重复工具 ID 或自相矛盾的结束状态
-	StopReasonMaxModelCalls      StopReason = "max_model_calls"      // 达到最大模型调用次数预算上限
-	StopReasonMaxToolCalls       StopReason = "max_tool_calls"       // 剩余工具执行次数预算不足以容纳当前批次计划执行的 Handler
-	StopReasonCanceled           StopReason = "canceled"             // 运行因 context.Canceled 取消
-	StopReasonDeadlineExceeded   StopReason = "deadline_exceeded"    // 运行因 context.DeadlineExceeded 超时
-	StopReasonModelError         StopReason = "model_error"          // 模型调用发生传输、鉴权、HTTP 或解码失败
+	StopReasonCompleted               StopReason = "completed"                 // 模型正常返回最终文本回答，无待执行工具
+	StopReasonToolCallsPending        StopReason = "tool_calls_pending"        // 模型提出了工具调用，尚未执行
+	StopReasonOutputLimit             StopReason = "output_limit"              // 模型输出因长度上限（FinishReasonLength）被截断
+	StopReasonInvalidModelOutput      StopReason = "invalid_model_output"      // 模型返回内容过滤、缺失消息、重复工具 ID 或自相矛盾的结束状态
+	StopReasonMaxModelCalls           StopReason = "max_model_calls"           // 达到最大模型调用次数预算上限
+	StopReasonMaxToolCalls            StopReason = "max_tool_calls"            // 剩余工具执行次数预算不足以容纳当前批次计划执行的 Handler
+	StopReasonCanceled                StopReason = "canceled"                  // 运行因 context.Canceled 取消
+	StopReasonDeadlineExceeded        StopReason = "deadline_exceeded"         // 运行因 context.DeadlineExceeded 超时
+	StopReasonModelError              StopReason = "model_error"               // 模型调用发生传输、鉴权、HTTP 或解码失败
+	StopReasonContextPreparationError StopReason = "context_preparation_error" // 请求前上下文准备函数失败或返回非法历史
 )
 
 // UsageStatus 表示单次模型请求或整次运行主循环用量的完整性状态。
