@@ -31,7 +31,8 @@ type Route struct {
 type Protocol string
 
 const (
-	ProtocolOpenAIChat Protocol = "openai-chat" // OpenAI 对话
+	ProtocolOpenAIChat        Protocol = "openai-chat"        // OpenAI Chat Completions
+	ProtocolAnthropicMessages Protocol = "anthropic-messages" // Anthropic Messages
 )
 
 // 本次调用要执行的操作。
